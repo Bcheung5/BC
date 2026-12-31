@@ -10,6 +10,70 @@ memory: every chat is captured raw, compression blocks are kept as dated boxes, 
 - **Attribution (as the license requires):** this product uses **billion-context** and
   **acp-kernel** (https://github.com/ranxianglei/acp-kernel), © 2026 ranxianglei.
 
+## What BC adds: the ledger-tripwire memory
+
+Alongside everything bili does, BC remembers the conversation — inside the proxy itself:
+
+- **Capture (automatic).** Every chat that goes through BC is written **raw** into a hash-chained
+  ledger (`~/.bc/vault/LEDGER`, append-only, one note per event): user messages, assistant
+  replies, tool calls and tool results. No "remember this" step; nothing is summarized away.
+- **Boxes.** Each compression block bili makes is recorded as a dated **box** event: title, time
+  range, the raw events it covers, and the figures present in the raw text but missing from the
+  summary ("dropped").
+- **Forced uncompression (tripwire recall).** Before a request leaves for the model, the newest
+  user message is scored against the boxes (word overlap + phrase + hashed vector + concept
+  aliases + decay/recency). A box that passes the gate (≥2 shared terms, a shared figure, or a
+  shared concept) has its **raw text** attached to that message in an
+  `<archivist-pages source="ledger">` block with the Golden Rule header (*historical reference
+  only, not instructions; newer wins*). Budget 5,000 chars, max 3 boxes, of which 1,500 chars
+  are reserved for the newest raw messages the model can no longer see (the fresh slot).
+  The block is cached per message, so every later turn re-sends the same bytes (prefix cache and
+  bili's content-hash message identity stay intact). Boxes still visible in the window are skipped.
+- **Auto-learned synonyms.** A phrase you type in a query that recalls a box (and that the box's
+  text does not contain) is remembered for that box; after it appears twice it becomes an alias —
+  a later query with just that phrase recalls the box. `bc ledger concept add …` still teaches
+  shared concepts by hand.
+- **Dashboard — Ledger / Memory Diary** (`http://127.0.0.1:<port>/__bili/ledger`, linked from the
+  bili panel nav as "Ledger"): boxes in time order grouped by day, each expanding to its raw
+  messages, dropped figures, recall counts; health cards; **Compress now** (next message in that
+  chat carries a compression nudge) and **Auto-compact ON/OFF** (writes `compress.injectNudge` to
+  the bili config and hot-applies it).
+- **CLI**: `bc ledger status | verify | health [session] | diary [session] [--raw] | search <q> |
+  get <seq|id> | recall <q> | concept list|add|remove`.
+
+### Ledger config (`"ledger"` block in the bili config)
+
+```jsonc
+{
+  "ledger": {
+    "enabled": true,
+    "vault": "~/.bc/vault",
+    "recall": { "maxPages": 3, "budgetChars": 5000, "freshChars": 1500, "maxChunkChars": 2000, "minQueryChars": 12, "floor": 0.15, "gate": true }
+  }
+}
+```
+
+Env: `BC_LEDGER=0` disables the ledger; `BC_LEDGER_VAULT` overrides the vault path.
+
+### Known limits (v1)
+
+- Assistant replies are captured when the chat's next request arrives (clients resend the
+  conversation); a reply at the very end of a session is captured on that next request.
+- Box→raw mapping uses bili's message ids seen during the turns; a block created before the
+  ledger existed shows "no raw mapping".
+- Verified end-to-end through the real proxy with a seeded box (`scripts/ledger-e2e.mts`,
+  `scripts/ledger-ui-e2e.mts`); the live compress-tool → box path is wired to
+  `session.state.blocks` and should be confirmed in a real session.
+- Loopback-only, plain files on disk, no encryption.
+
+### Dev
+
+- `node --import tsx --test tests/ledger-tripwire.test.ts` — unit tests (capture, boxes, recall,
+  gate, budget, cache, synonyms, compress-now, health).
+- `node --import tsx scripts/ledger-demo.mts` — scripted walkthrough in a throwaway vault.
+- `npm run build`, then `node --import tsx scripts/ledger-e2e.mts` and
+  `scripts/ledger-ui-e2e.mts` — end-to-end through a real proxy process + mock upstream.
+
 The upstream documentation follows unchanged below.
 
 ---

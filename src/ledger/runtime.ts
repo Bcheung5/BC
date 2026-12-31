@@ -112,7 +112,8 @@ export function selectWindow(text: string, query: string, maxChars: number): { t
     const i = lower.indexOf(t);
     if (i >= 0 && (hit < 0 || i < hit)) hit = i;
   }
-  const start = Math.max(0, Math.min(hit - 300, text.length - maxChars));
+  const lead = Math.min(300, Math.floor(maxChars / 3));
+  const start = Math.max(0, Math.min(hit - lead, text.length - maxChars));
   let end = start + maxChars;
   if (end < text.length) {
     const nl = text.lastIndexOf("\n", end);
@@ -265,7 +266,7 @@ export class LedgerRuntime {
       if (!m || typeof m !== "object") continue;
       const content = messageContent(m);
       if (!content) continue;
-      const key = messageKey(m);
+      const key = stableKey(m); // tag-stripped, so a bili render prefix never mints a duplicate
       const ck = `${sid}\0${key}`;
       const n = walkCounts.get(ck) ?? 0;
       walkCounts.set(ck, n + 1);
@@ -289,7 +290,7 @@ export class LedgerRuntime {
     for (const m of msgs ?? []) {
       if (!m || typeof m !== "object") continue;
       if (!messageContent(m)) continue;
-      const key = messageKey(m);
+      const key = stableKey(m);
       const ck = `${sid}\0${key}`;
       const n = walkCounts.get(ck) ?? 0;
       walkCounts.set(ck, n + 1);
