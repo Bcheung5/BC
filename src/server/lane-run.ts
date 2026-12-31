@@ -163,11 +163,17 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     // field — the spine never defaults a wire shape.
     const isTitleGen = inA.isTitleGen(parsed);
 
+    // BC: loopback upstreams are local models (LM Studio / llama.cpp etc.). Their
+    // chat templates are strict and their windows small, and they imitate bili's
+    // marker protocol — so the ACP surface (render tags, compress prompt, nudge,
+    // tool injection) stays OFF for them. The ledger-tripwire layer still runs.
+    const bcLocalLoopback = isLoopbackOrigin(upstreamOrigin);
+
     // Tool-injection suppression is a CLIENT-ENTRY fact (the zed lane rides
     // NDJSON byte-passthrough; handle.ts resolves the wire family and publishes
     // the fact as LaneArgs.noToolInject) — the spine never reads a client
     // marker header.
-    const shouldInject = opts.compress.injectTool && (outA.gateToolInjectOnTitleGen ?? true ? !isTitleGen : true) && a.noToolInject !== true;
+    const shouldInject = !bcLocalLoopback && opts.compress.injectTool && (outA.gateToolInjectOnTitleGen ?? true ? !isTitleGen : true) && a.noToolInject !== true;
     const injectTools = shouldInject && !pluginMode;
     // #5527 × #9633: the eg probe null-marks the conversation array, so the
     // Responses preamble declarations must ride along separately or the lane
@@ -178,7 +184,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     const convField = inA.conversationField;
     const inboundConversation = (body: Record<string, unknown>): unknown[] => { const c = body[convField]; return Array.isArray(c) ? c : []; };
     let inboundMessageCount = (() => { const c = parsed[convField]; return Array.isArray(c) ? c.length : 1; })();
-    const renderStrategy = inA.renderStrategy({ isCompactionTrigger: inA.compactionTrigger?.(parsed) ?? false });
+    const renderStrategy = bcLocalLoopback ? "none" : inA.renderStrategy({ isCompactionTrigger: inA.compactionTrigger?.(parsed) ?? false });
 
     // #2798: strip echoed ACP panels / marker reports (shared, keyed by protocol).
     let markerCounts = stripRawStage(parsed, inbound);
@@ -457,7 +463,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             renderMsgs, egTailFrom, egressArmed, egressSwapApplied,
             msgs, originalMessages, tokenCount, tokenCountSource, renderStrategy,
             knownRefsBefore, activeBefore, reconcileOutcome, foldCoveredBefore,
-            laneDecisions, injectNudge: opts.compress.injectNudge, injectTool: opts.compress.injectTool,
+            laneDecisions, injectNudge: bcLocalLoopback ? false : opts.compress.injectNudge, injectTool: opts.compress.injectTool,
             decide, modelForDiag: kopts?.modelForDiag ?? model, pluginMode,
             compactForm: a.compactionForm, compactionTrigger: kopts?.compactionTrigger,
             detectRewrite: kopts?.detectRewrite ?? { shouldRun: true, dshWitness: false },
