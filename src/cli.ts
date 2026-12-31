@@ -65,6 +65,7 @@ import { runStorageBackupCommand, runStorageRepairCommand } from "./storage-back
 import { installPackFromNpm, removePackFile } from "./pack-install.js";
 import { listResolvedPacks } from "./compress-settings.js";
 import { renderJson, renderText, runDiff } from "./acp-cache-diff.js";
+import { runLedgerCommand } from "./ledger/cli.js";
 import { fixDshLedgers, renderDoctorReport, renderLedgerFixReport, runDoctor } from "./doctor.js";
 import { VERSION, PACKAGE_NAME, BUILD_COMMIT, BUILD_INFO, buildLine, describeChannel } from "./version.js";
 
@@ -257,6 +258,11 @@ Config: ${defaultConfigFile()}
   Set port/host/debug/providers/compress/autoUpdate there. See README §Configuration.
   Env vars (ACP_*, BILI_*) also work and override the file; CLI flags win.
 
+  bc ledger status|verify|health|diary|search|get|recall|concept
+                                   the ledger-tripwire memory (vault: ~/.bc/vault): every
+                                   chat message is captured raw, bili's compression blocks
+                                   are kept as dated boxes, and the raw history a new
+                                   message needs is attached to it automatically
 Docs: https://github.com/Bcheung5/BC   (upstream: https://github.com/ranxianglei/billion-context)
 `.replace(/\bbili\b/g, "bc");
 
@@ -785,6 +791,12 @@ export function parseArgs(argv: string[]): Parsed {
 }
 
 export async function main(): Promise<void> {
+    // BC: `bc ledger …` has its own argument parser (queries may contain anything).
+    const rawArgv = process.argv.slice(2);
+    if (rawArgv[0] === "ledger") {
+        process.exitCode = await runLedgerCommand(rawArgv.slice(1));
+        return;
+    }
     const { command, client, clientArgs, mitmDomains, overrides, updateVersion, updateForce, pinDuration, pinClear, installRef, installDuration, installStatusCmd, installForce, exportSelector, exportOutput, exportFull, exportJsonl, registerConversationId, pluginAction, pluginAgent, pluginWithMcp, pluginSpec, pluginForce, pluginHome, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput, doctorJson, doctorFix, packAction, packSpec, packProject, packForce } = parseArgs(process.argv.slice(2));
     // -c/--config fail-fast: a bare NAME that resolves to a missing
     // <configDir>/NAME.json names the typo + the available siblings instead of

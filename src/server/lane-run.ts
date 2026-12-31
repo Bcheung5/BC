@@ -54,6 +54,7 @@ import { readFlowSystem } from "../storage/egress-serve.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
 import type { Prepared } from "../server.js";
 import type { CacheMarksOutcome, LaneArgs, LanePreparedExtra, LaneRelayDecision } from "./lane-runtime.js";
+import { ledgerApplyPages, ledgerCapture, ledgerRegisterAlias, ledgerSyncBoxes } from "../ledger/hooks.js";
 
 // #9376: the two decisions of the system-head seam, extracted as pure
 // functions so the contract is directly pinnable without a full lane run
@@ -174,6 +175,8 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     let sysParts: string[] = [];
     let laneState: unknown;
     let cacheMarks: CacheMarksOutcome | undefined;
+    // BC ledger: whether the outbound request may receive ledger pages this turn.
+    let ledgerInjectOk = true;
 
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
     try {
@@ -371,6 +374,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             }
         }
         judgeBaseline = renderMsgs !== msgs ? renderMsgs : undefined;
+        // BC ledger: capture the conversation raw (one event per new message) and
+        // register id aliases for the later block→raw mapping. Never throws.
+        await ledgerCapture(sessionId, msgs, log);
+        await ledgerRegisterAlias(sessionId, renderMsgs, log);
         const knownRefsBefore = new Set(Object.keys(session.state.messageRefs.byRaw));
         const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, imageReserveFor(session, inA.imageReserveWire, parsed, opts, upstreamOrigin));
         const activeBefore = new Set(session.state.blocks.filter((b) => b.active).map((b) => b.blockId));
@@ -414,6 +421,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             foldWarnSuppressed: kopts?.foldWarnSuppressed ?? isTitleGen,
         });
         const { turn, egressMessages, egIncremental, willInjectNudge, emergencyPressureHeld } = pipeline;
+        // BC ledger: record bili's compression blocks as dated "box" events and
+        // decide whether this turn may carry ledger pages (not on side requests).
+        ledgerInjectOk = !isTitleGen && !isCompactionTrigger && !internalFallback;
+        await ledgerSyncBoxes(session, log);
         nudge = pipeline.nudge;
         processedMessages = pipeline.processedMessages;
         snapFlush = pipeline.snapFlush;
@@ -615,7 +626,11 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     }
 
     // —— OUTPUT CONVERSION: core (+ system/tools/nudge) -> complete wire body (outbound adapter) ——
-    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], flowSystem, cacheMarks, nudgeText, model, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, strictEchoArmed, log, laneState, relay: relayDecision, headers: req.headers, billingUpstream: a.billingUpstream, identity: a.identity });
+    // BC ledger: forced uncompression — pages from the ledger are appended to the
+    // newest user message (and cached blocks re-applied to earlier ones) on a
+    // COPY of the core; bili's own view/record stays untouched.
+    const wireCore = (await ledgerApplyPages((processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], { sessionId, enabled: ledgerInjectOk, log })) as BiliMessage[];
+    const rebuilt = outA.toWire({ core: wireCore, flowSystem, cacheMarks, nudgeText, model, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, strictEchoArmed, log, laneState, relay: relayDecision, headers: req.headers, billingUpstream: a.billingUpstream, identity: a.identity });
     if (outA.clampPath) {
         const path = outA.clampPath(parsed);
         if (path !== undefined) {

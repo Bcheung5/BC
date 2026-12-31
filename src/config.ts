@@ -2097,6 +2097,8 @@ type FileConfig = {
     debug?: boolean;
     dumpSse?: string;
     passthrough?: boolean;
+    /** BC: ledger-tripwire memory settings ({ enabled, vault, recall: { … } }). */
+    ledger?: unknown;
     autoUpdate?: boolean;
     /** Opt-in self-restart when a newer version is installed on disk (#811). */
     autoRestartOnUpdate?: boolean;
@@ -2638,6 +2640,8 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
     "port", "host", "upstream", "providersPath", "providers", "proxy",
     "modelContextLimit", "sessionHeader", "log", "debug", "dumpSse",
     "passthrough", "autoUpdate", "autoRestartOnUpdate", "updateTag",
+    // BC: the ledger-tripwire memory block (src/ledger/config.ts).
+    "ledger",
     "advisoryCheck", "advisoryUrl", "releaseNotesCheck", "releaseNotesUrl", "remoteAnnouncementsUrl",
     "upstreamProxy", "upstreamProxyMode",
     "logFile", "compress", "promptCache", "mitm", "maskHosts",
