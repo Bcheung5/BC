@@ -246,9 +246,25 @@ export class Ledger {
       if (!f) return null;
       return this._readFile(f.file);
     }
-    const file = `${String(idOrSeq).replace(/\.md$/, '')}.md`;
+    const id = String(idOrSeq).replace(/\.md$/, '');
+    if (!/^\d{6,}-[0-9a-f]{10}$/.test(id)) return null; // only a real ledger note id (no path traversal)
+    const file = `${id}.md`;
     if (!(await exists(this.dir, file))) return null;
     return this._readFile(file);
+  }
+
+  /** Events with a sequence number greater than `seq` — reads only the newer notes (incremental sync). */
+  async readSince(seq) {
+    const out = [];
+    for (const f of await this.eventFiles()) {
+      if (f.seq <= seq) continue;
+      try {
+        out.push(await this._readFile(f.file));
+      } catch (err) {
+        out.push({ id: path.basename(f.file, '.md'), file: f.file, seq: f.seq, error: err.message });
+      }
+    }
+    return out;
   }
 
   /** Every event in chain order. Unreadable notes come back with an `error` field instead of throwing. */
@@ -305,7 +321,7 @@ export class Ledger {
       checked++;
     }
     if (head.seq !== lastSeq || head.hash !== prev) {
-      const hint = head.seq < lastSeq ? ' (head is behind the notes: `lt recover` re-attaches it if they are a valid continuation)' : '';
+      const hint = head.seq < lastSeq ? ' (head is behind the notes: `bc ledger recover` re-attaches it if they are a valid continuation)' : '';
       problems.push({ type: 'head-mismatch', file: '.head', detail: `head says seq ${head.seq} / ${head.hash.slice(0, 10)}…, notes end at seq ${lastSeq} / ${prev.slice(0, 10)}…${hint}` });
     }
     const names = await fs.readdir(this.dir);

@@ -92,7 +92,9 @@ try {
   const bad = await (await fetch(`${base}/__bili/ledger/auto-compact`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ on: "yes" }) })).json();
   assert.equal(bad.ok, false);
 
-  // 4) Compress now sets the one-shot flag; the next request of that session consumes it
+  // 4) Compress now sets the one-shot flag. This mock upstream is loopback, and loopback
+  //    sessions have bili's ACP surface off (no compress tool) — so the flag must NOT be
+  //    consumed (H6): no compress() nudge may be injected on a session that has no tool.
   const now = await (await fetch(`${base}/__bili/ledger/compress-now`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ session: "zcode-demo" }) })).json();
   console.log("compress-now:", JSON.stringify(now));
   assert.equal(now.ok, true);
@@ -112,10 +114,11 @@ try {
   assert.equal(r.status, 200, r.text.slice(0, 300));
   await new Promise((r2) => setTimeout(r2, 300));
   const pending2 = JSON.parse(await fs.readFile(path.join(vault, "compress-requests.json"), "utf8"));
-  assert.equal(pending2["zcode-demo"], undefined, "flag consumed by the request");
+  assert.ok(pending2["zcode-demo"], "flag NOT consumed on a loopback session (no compress tool there — H6)");
   const sent = JSON.parse(received[0].body).messages as any[];
   console.log("upstream messages roles:", sent.map((m: any) => m.role).join(","));
   const last = sent[sent.length - 1];
+  assert.ok(!String(last.content).includes("efficiency nudge"), "no compress() nudge was injected on the loopback session");
   console.log("last upstream message (first 200):", String(last.content).slice(0, 200).replace(/\n/g, " "));
   console.log("UI OK");
 } catch (err) {

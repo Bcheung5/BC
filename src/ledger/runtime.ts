@@ -20,7 +20,7 @@ import { ConceptRegistry } from "./concepts.js";
 import { HashingEmbedder } from "./embedder.js";
 import { cosine, decayFactor } from "./index.js";
 import { HeuristicVerifier } from "./verifier.js";
-import { atomicWriteJson, contentTokens, fnv1a, isNumberToken, nowIso, readJsonFile, sha256hex, tokenize, truncate } from "./util.js";
+import { atomicWriteJson, contentTokens, fnv1a, isNumberToken, nowIso, readJsonFile, sha256hex, tokenize, truncate, withLock } from "./util.js";
 
 export const PAGES_OPEN = '<archivist-pages source="ledger">';
 export const PAGES_CLOSE = "</archivist-pages>";
@@ -41,6 +41,19 @@ const r3 = (n) => Math.round(n * 1000) / 1000;
 /** bili prefixes some rendered messages with `<acp ...>ref</acp>\n`; that tag is not part of the message. */
 export function stripAcpTagPrefix(text: unknown): string {
   return String(text ?? "").replace(/^<acp [^>]*>[^<]*<\/acp>\n?/, "");
+}
+
+/** Neutralize the pages delimiter inside recalled text so untrusted content can never close the reference fence early. */
+export function sanitizePageText(text: unknown): string {
+  return String(text ?? "").replace(/<\/?archivist-pages\b/gi, (m) => m.replace("<", "&lt;"));
+}
+
+/** Messages that carry a wire-format sidecar: coreToX re-emits the raw block and ignores m.text (so pages appended to m.text would vanish). */
+const SIDECAR_FIELDS = ["rawAnthropicBlock", "rawAnthropicMessage", "rawOpenaiContent", "rawOpenaiContentParts", "rawOpenaiMessage", "rawResponsesItem", "rawResponseImagePart", "rawGoogleParts", "imagePart"];
+export function isSidecarMessage(m: any): boolean {
+  if (!m || typeof m !== "object") return false;
+  for (const f of SIDECAR_FIELDS) if (m[f] !== undefined) return true;
+  return false;
 }
 
 /** What a core message is, for the ledger. Returns null for things we never capture. */
@@ -127,6 +140,10 @@ const fmtTime = (ms: number): string => {
   return new Date(ms).toISOString().replace("T", " ").slice(0, 16) + "Z";
 };
 
+async function statMtime(file: string): Promise<number> {
+  try { return (await fs.stat(file)).mtimeMs; } catch { return 0; }
+}
+
 export class LedgerRuntime {
   constructor(opts) {
     this.opts = opts;
@@ -159,43 +176,87 @@ export class LedgerRuntime {
     this.seqByKey = new Map(); // `${sid}\0${key}\0${n}` -> seq
     this.alias = new Map(); // `${sid}\0${biliMessageId}` -> `${sid}\0${key}\0${n}`
     this.boxes = new Map(); // blockId -> latest doc
+    this.locksDir = path.join(this.vault, ".locks");
+    this._augmentMtime = await statMtime(this.augmentFile);
+    this._learnedMtime = await statMtime(this.learnedFile);
     await this._reload();
   }
 
-  async _reload() {
-    const evs = (await this.ledger.list()).filter((e) => !e.error);
-    this.events = evs;
-    this.eventBySeq = new Map(evs.map((e) => [e.seq, e]));
-    this.captured = new Map();
-    this.seqByKey = new Map();
-    this.boxes = new Map();
-    for (const ev of evs) {
-      const m = ev.meta ?? {};
-      if (MESSAGE_KINDS.has(ev.kind) && typeof m.key === "string" && m.session) {
-        const k = `${m.session}\0${m.key}`;
-        const n = Number.isInteger(m.n) ? m.n : 0;
-        this.captured.set(k, Math.max(this.captured.get(k) ?? 0, n + 1));
-        this.seqByKey.set(`${k}\0${n}`, ev.seq);
-      } else if (ev.kind === "box" && typeof m.blockId === "string") {
-        this._applyBoxEvent(ev);
-      }
-    }
-    for (const ev of evs) {
-      if (ev.kind !== "recall") continue;
-      for (const p of ev.meta?.pages ?? []) {
+  _resetMemory() {
+    this.events = [];
+    this.eventBySeq = new Map();
+    this.captured = new Map(); // `${sid}\0${key}` -> occurrences captured
+    this.seqByKey = new Map(); // `${sid}\0${key}\0${n}` -> seq
+    this.boxes = new Map(); // blockId -> latest doc
+    // Id aliases are re-derived from the persisted meta.msgId of every message event, so a
+    // restarted process can still resolve bili block ids to raw seqs (H1).
+    this.alias = new Map(); // `${sid}\0${biliMessageId}` -> `${sid}\0${key}\0${n}`
+  }
+
+  /** Fold one ledger event into the in-memory projections (shared by full reload and incremental sync). */
+  _indexEvent(ev) {
+    this.events.push(ev);
+    this.eventBySeq.set(ev.seq, ev);
+    const m = ev.meta ?? {};
+    if (MESSAGE_KINDS.has(ev.kind) && typeof m.key === "string" && m.session) {
+      const k = `${m.session}\0${m.key}`;
+      const n = Number.isInteger(m.n) ? m.n : 0;
+      this.captured.set(k, Math.max(this.captured.get(k) ?? 0, n + 1));
+      this.seqByKey.set(`${k}\0${n}`, ev.seq);
+      if (typeof m.msgId === "string" && m.msgId) this.alias.set(`${m.session}\0${m.msgId}`, `${k}\0${n}`);
+    } else if (ev.kind === "box" && typeof m.blockId === "string") {
+      this._applyBoxEvent(ev);
+    } else if (ev.kind === "recall") {
+      for (const p of m.pages ?? []) {
         if (p?.type === "box" && p.blockId) {
           const d = this.boxes.get(p.blockId);
           if (d) d.recalled = (d.recalled ?? 0) + 1;
         }
       }
     }
+  }
+
+  async _reload() {
+    const evs = (await this.ledger.list()).filter((e) => !e.error);
+    this._resetMemory();
+    for (const ev of evs) this._indexEvent(ev);
     this._lastSeq = evs.length ? evs[evs.length - 1].seq : 0;
   }
 
-  /** Re-read the whole ledger if another process appended to it. */
+  /** Pick up appends from other processes: incremental for new events, full rebuild on a rewind. */
   async _syncHead() {
     const head = await this.ledger.head();
-    if (head.seq !== this._lastSeq) await this._reload();
+    if (head.seq < this._lastSeq) {
+      await this._reload();
+    } else if (head.seq > this._lastSeq) {
+      let fresh = null;
+      try { fresh = await this.ledger.readSince(this._lastSeq); } catch { fresh = null; }
+      if (fresh === null) await this._reload();
+      else {
+        for (const ev of fresh) {
+          if (!ev || ev.error || ev.seq <= this._lastSeq) continue;
+          this._indexEvent(ev);
+          this._lastSeq = ev.seq;
+        }
+      }
+    }
+    await this._syncAux();
+  }
+
+  /** Reload augment.json / learned.json when another process changed them (mtime). */
+  async _syncAux() {
+    const am = await statMtime(this.augmentFile);
+    if (am !== this._augmentMtime) {
+      this._augmentMtime = am;
+      const a = (await readJsonFile(this.augmentFile)) ?? {};
+      if (a && typeof a === "object" && !Array.isArray(a)) this.augment = a;
+    }
+    const lm = await statMtime(this.learnedFile);
+    if (lm !== this._learnedMtime) {
+      this._learnedMtime = lm;
+      const l = (await readJsonFile(this.learnedFile)) ?? {};
+      if (l && typeof l === "object" && !Array.isArray(l)) this.learned = l;
+    }
   }
 
   async _append(kind, text, meta = {}) {
@@ -223,22 +284,23 @@ export class LedgerRuntime {
   _applyBoxEvent(ev) {
     const m = ev.meta ?? {};
     const prev = this.boxes.get(m.blockId);
+    const intOrNull = (v) => (Number.isInteger(v) ? v : null);
     const doc = this._makeDoc({
       blockId: m.blockId,
       session: m.session ?? "default",
       eventId: ev.id,
       seq: ev.seq,
       summary: ev.text ?? "",
-      topic: m.topic ?? "",
-      title: m.title ?? autoTitle(ev.text ?? ""),
+      topic: typeof m.topic === "string" ? m.topic : "",
+      title: typeof m.title === "string" && m.title ? m.title : autoTitle(ev.text ?? ""),
       active: m.active !== false,
-      createdAt: typeof m.createdAt === "number" ? m.createdAt : Date.parse(ev.ts) || Date.now(),
-      rawSeqs: Array.isArray(m.rawSeqs) ? m.rawSeqs : [],
-      from: m.from ?? null,
-      to: m.to ?? null,
-      dropped: Array.isArray(m.dropped) ? m.dropped : [],
-      sig: m.sig ?? "",
-      recalled: prev?.recalled ?? 0,
+      createdAt: typeof m.createdAt === "number" && Number.isFinite(m.createdAt) ? m.createdAt : Date.parse(ev.ts) || Date.now(),
+      rawSeqs: Array.isArray(m.rawSeqs) ? m.rawSeqs.filter((x) => Number.isInteger(x)) : [],
+      from: intOrNull(m.from),
+      to: intOrNull(m.to),
+      dropped: Array.isArray(m.dropped) ? m.dropped.filter((x) => typeof x === "string") : [],
+      sig: typeof m.sig === "string" ? m.sig : "",
+      recalled: Number.isInteger(prev?.recalled) ? prev.recalled : 0,
     });
     this.boxes.set(m.blockId, doc);
   }
@@ -258,25 +320,34 @@ export class LedgerRuntime {
    */
   async capture(sessionId, msgs, log: (level: string, msg: string) => void = () => {}) {
     if (!this.opts.enabled) return { added: 0 };
-    await this._syncHead();
     const sid = String(sessionId ?? "default");
-    const walkCounts = new Map<string, number>();
     let added = 0;
-    for (const m of msgs ?? []) {
-      if (!m || typeof m !== "object") continue;
-      const content = messageContent(m);
-      if (!content) continue;
-      const key = stableKey(m); // tag-stripped, so a bili render prefix never mints a duplicate
-      const ck = `${sid}\0${key}`;
-      const n = walkCounts.get(ck) ?? 0;
-      walkCounts.set(ck, n + 1);
-      if (typeof m.id === "string" && m.id) this.alias.set(`${sid}\0${m.id}`, `${ck}\0${n}`);
-      if (n < (this.captured.get(ck) ?? 0)) continue;
-      const meta = { session: sid, key, n, ...(typeof m.id === "string" && m.id ? { msgId: m.id } : {}), ...(typeof m.ts === "number" ? { msgTs: m.ts } : {}) };
-      const ev = await this._append(content.kind, content.text, meta);
-      this.captured.set(ck, n + 1);
-      this.seqByKey.set(`${ck}\0${n}`, ev.seq);
-      added++;
+    try {
+      // The whole read-compute-append cycle runs under a cross-process lock, so two
+      // processes fed the same conversation cannot both decide a message is new (H2).
+      await withLock(path.join(this.locksDir, "capture"), async () => {
+        await this._syncHead();
+        const walkCounts = new Map<string, number>();
+        for (const m of msgs ?? []) {
+          if (!m || typeof m !== "object") continue;
+          const content = messageContent(m);
+          if (!content) continue;
+          const key = stableKey(m); // tag-stripped, so a bili render prefix never mints a duplicate
+          const ck = `${sid}\0${key}`;
+          const n = walkCounts.get(ck) ?? 0;
+          walkCounts.set(ck, n + 1);
+          if (typeof m.id === "string" && m.id) this.alias.set(`${sid}\0${m.id}`, `${ck}\0${n}`);
+          if (n < (this.captured.get(ck) ?? 0)) continue;
+          const meta = { session: sid, key, n, ...(typeof m.id === "string" && m.id ? { msgId: m.id } : {}), ...(typeof m.ts === "number" ? { msgTs: m.ts } : {}) };
+          const ev = await this._append(content.kind, content.text, meta);
+          this.captured.set(ck, n + 1);
+          this.seqByKey.set(`${ck}\0${n}`, ev.seq);
+          added++;
+        }
+      });
+    } catch (err) {
+      log("warn", `[ledger] capture failed: ${err?.message ?? err}`);
+      return { added: 0 };
     }
     if (added) log("info", `[ledger] captured ${added} new message(s) for ${sid}`);
     return { added };
@@ -326,7 +397,11 @@ export class LedgerRuntime {
       const sig = sha256hex(`${summary}\0${active ? "1" : "0"}\0${b.tier ?? ""}\0${b.topic ?? ""}`).slice(0, 16);
       const prev = this.boxes.get(b.blockId);
       if (prev && prev.sig === sig) continue;
-      const seqs = this._resolveBlockSeqs(sid, b);
+      // A summary update whose covered ids cannot be resolved right now (e.g. after a
+      // restart when the block only references messages our alias map never saw) must
+      // not wipe the raw mapping an earlier box event already established (H1).
+      const resolved = this._resolveBlockSeqs(sid, b);
+      const seqs = resolved.length ? resolved : (prev?.rawSeqs ?? []);
       const rawTexts = [];
       for (const s of seqs) {
         const e = this.eventBySeq.get(s);
@@ -375,30 +450,38 @@ export class LedgerRuntime {
    * (a future query with just that phrase then scores the box as a match).
    */
   async _learnFromRecall(query, chosen) {
-    const tokens = contentTokens(query).filter((t) => t.length >= 3 && !isNumberToken(t) && /^[a-z][a-z'-]+$/.test(t));
+    // Conservative: only words of 4+ letters and phrases of 9+ chars (drops filler bigrams like "right now").
+    const tokens = contentTokens(query).filter((t) => t.length >= 4 && !isNumberToken(t) && /^[a-z][a-z'-]+$/.test(t));
     if (tokens.length < 2) return;
     const phrases = [];
     for (let i = 0; i + 1 < tokens.length; i++) {
       const p = `${tokens[i]} ${tokens[i + 1]}`;
-      if (p.length >= 6) phrases.push(p);
+      if (p.length >= 9) phrases.push(p);
     }
     if (!phrases.length) return;
-    let changed = false;
-    for (const { c } of chosen) {
-      const d = c.doc;
-      const textLower = ` ${String(d.text).toLowerCase().replace(/\s+/g, " ")} `;
-      const bucket = (this.learned[d.blockId] ??= {});
-      for (const p of phrases) {
-        if (textLower.includes(` ${p} `)) continue; // already in the box text: not a new synonym
-        bucket[p] = (bucket[p] ?? 0) + 1;
-        changed = true;
-      }
-    }
-    if (changed) {
-      try {
-        await atomicWriteJson(this.learnedFile, this.learned);
-      } catch { /* best effort */ }
-    }
+    try {
+      await withLock(path.join(this.locksDir, "learned"), async () => {
+        const disk = (await readJsonFile(this.learnedFile)) ?? {};
+        const learned = disk && typeof disk === "object" && !Array.isArray(disk) ? disk : {};
+        let changed = false;
+        for (const { c } of chosen) {
+          const d = c.doc;
+          const textLower = ` ${String(d.text).toLowerCase().replace(/\s+/g, " ")} `;
+          const bucket = (learned[d.blockId] ??= {});
+          for (const p of phrases) {
+            if (textLower.includes(` ${p} `)) continue; // already in the box text: not a new synonym
+            if (!(p in bucket) && Object.keys(bucket).length >= 10) continue; // cap 10 learned phrases per box
+            bucket[p] = (bucket[p] ?? 0) + 1;
+            changed = true;
+          }
+        }
+        if (changed) {
+          await atomicWriteJson(this.learnedFile, learned);
+          this.learned = learned;
+          this._learnedMtime = await statMtime(this.learnedFile);
+        }
+      });
+    } catch { /* best effort */ }
   }
 
   // ---------------------------------------------------- manual compress flags
@@ -407,24 +490,28 @@ export class LedgerRuntime {
   async requestCompressNow(sessionId) {
     const sid = String(sessionId ?? "default");
     const file = path.join(this.vault, "compress-requests.json");
-    let data = {};
-    try { data = JSON.parse(await fs.readFile(file, "utf8")) || {}; } catch { data = {}; }
-    data[sid] = Date.now();
-    await atomicWriteJson(file, data);
-    return { session: sid, at: data[sid] };
+    return await withLock(path.join(this.locksDir, "compress-requests"), async () => {
+      let data = {};
+      try { data = JSON.parse(await fs.readFile(file, "utf8")) || {}; } catch { data = {}; }
+      data[sid] = Date.now();
+      await atomicWriteJson(file, data);
+      return { session: sid, at: data[sid] };
+    });
   }
 
   /** True once, when a pending "compress now" request for this session exists. */
   async consumeCompressNow(sessionId) {
     const sid = String(sessionId ?? "default");
     const file = path.join(this.vault, "compress-requests.json");
-    let data;
-    try { data = JSON.parse(await fs.readFile(file, "utf8")) || {}; } catch { return false; }
-    const at = data[sid];
-    if (!at) return false;
-    delete data[sid];
-    try { await atomicWriteJson(file, data); } catch { /* best effort */ }
-    return Date.now() - Number(at) < 30 * 60 * 1000; // stale requests expire after 30 minutes
+    return await withLock(path.join(this.locksDir, "compress-requests"), async () => {
+      let data;
+      try { data = JSON.parse(await fs.readFile(file, "utf8")) || {}; } catch { return false; }
+      const at = data[sid];
+      if (!at) return false;
+      delete data[sid];
+      try { await atomicWriteJson(file, data); } catch { /* best effort */ }
+      return Date.now() - Number(at) < 30 * 60 * 1000; // stale requests expire after 30 minutes
+    });
   }
 
   // ------------------------------------------------------------------- recall
@@ -451,16 +538,13 @@ export class LedgerRuntime {
         if (tf) covered += Math.min(1, sat(tf, d.len));
       }
       let terms = Math.min(1, covered / queryTerms.length);
-      let phrase = queryBigrams.length ? queryBigrams.filter((h) => d.bg.has(h)).length / queryBigrams.length : 0;
+      const phrase = queryBigrams.length ? queryBigrams.filter((h) => d.bg.has(h)).length / queryBigrams.length : 0;
       const aliasHits = this._aliasHits(d, query);
-      if (aliasHits.length) {
-        // a learned synonym for this box: treat it as a strong keyword match
-        terms = Math.max(terms, 0.5);
-        phrase = Math.max(phrase, 0.5);
-      }
       const keyword = (1 - WEIGHTS.phraseWeight) * terms + WEIGHTS.phraseWeight * phrase;
       const vector = cosine(qvec, d.vec);
       let score = WEIGHTS.wVector * vector + WEIGHTS.wBm25 * keyword;
+      // A learned synonym is a modest boost only — it never bypasses the gate (M4).
+      if (aliasHits.length) score += 0.15;
       const ageDays = (now - (d.createdAt ?? now)) / 86400000;
       score *= decayFactor(ageDays, WEIGHTS.halfLifeDays, WEIGHTS.decayFloor);
       if (score >= this.opts.recall.floor) out.push({ doc: d, score: r3(score), parts: { vector: r3(vector), terms: r3(terms), phrase: r3(phrase), alias: aliasHits.length } });
@@ -473,10 +557,27 @@ export class LedgerRuntime {
     return out;
   }
 
+  /**
+   * Is this raw message currently visible to the model? `visibleCounts` maps a
+   * content key to how many occurrences of it are in the outbound window; the
+   * NEWEST c occurrences of a key are the visible ones (M6: a visible "yes"
+   * must not mark an older folded "yes" visible).
+   */
+  _isVisibleEvent(ev, sid, visibleCounts) {
+    const key = ev?.meta?.key;
+    if (typeof key !== "string") return false;
+    const c = visibleCounts?.get(key) ?? 0;
+    if (!c) return false;
+    const total = this.captured.get(`${sid}\0${key}`) ?? 0;
+    const n = Number.isInteger(ev.meta?.n) ? ev.meta.n : 0;
+    return total > 0 && n >= total - c;
+  }
+
   /** Build the pages block for one query. Returns { block, pages }. */
-  async _buildBlock(query, sid, visibleKeys) {
+  async _buildBlock(query, sid, visible, { learn = true } = {}) {
     const rc = this.opts.recall;
     const budget = rc.budgetChars;
+    const visibleCounts = visible instanceof Map ? visible : (visible?.counts instanceof Map ? visible.counts : new Map());
     const pages = []; // { sortTs, text, meta }
     let used = 0;
 
@@ -490,9 +591,8 @@ export class LedgerRuntime {
       if (!d.rawSeqs?.length) continue;
       const seqEvents = d.rawSeqs.map((s) => this.eventBySeq.get(s)).filter(Boolean);
       // A box whose raw messages are all visible in the window needs no page.
-      if (seqEvents.length && seqEvents.every((e) => visibleKeys.has(e.meta?.key))) continue;
-      const aliasHits = this._aliasHits(d, query);
-      if (rc.gate && !aliasHits.length) {
+      if (seqEvents.length && seqEvents.every((e) => this._isVisibleEvent(e, sid, visibleCounts))) continue;
+      if (rc.gate) {
         const gate = await this.verifier.verify({ query, event: { text: d.text } });
         if (!gate.ok) continue;
       }
@@ -500,7 +600,7 @@ export class LedgerRuntime {
     }
     const includedSeqs = new Set();
     for (const x of chosen) for (const e of x.seqEvents) includedSeqs.add(e.seq);
-    if (chosen.length) await this._learnFromRecall(query, chosen);
+    if (learn && chosen.length) await this._learnFromRecall(query, chosen);
 
     // 2) fresh slot: the newest raw messages of this chat that the model can no
     // longer see and that no recalled box already brings back.
@@ -511,12 +611,14 @@ export class LedgerRuntime {
       const ev = this.events[i];
       if (!MESSAGE_KINDS.has(ev.kind)) continue;
       if (ev.meta?.session !== sid) continue;
-      if (visibleKeys.has(ev.meta?.key ?? "\0")) continue;
+      if (this._isVisibleEvent(ev, sid, visibleCounts)) continue;
       if (includedSeqs.has(ev.seq)) continue;
-      const text = `[fresh #${ev.seq} · ${ev.ts} · ${ev.kind}]\n${ev.text}`;
-      if (freshUsed + text.length > freshCap) {
-        if (fresh.length === 0) continue; // too big alone: try older ones
-        break;
+      const head = `[fresh #${ev.seq} · ${ev.ts} · ${ev.kind}]\n`;
+      const room = freshCap - freshUsed;
+      let text = `${head}${sanitizePageText(ev.text)}`;
+      if (text.length > room) {
+        if (room < 160) break; // fresh slot is full
+        text = truncate(text, room); // an oversized hidden message is windowed, not skipped (M5)
       }
       fresh.push({ ev, text });
       freshUsed += text.length;
@@ -529,23 +631,22 @@ export class LedgerRuntime {
 
     // 3) box pages (raw text of the box, "uncompressed"), in score order, within
     // what is left of the budget (the unused part of the fresh slot is borrowable).
-    let recallPages = 0;
     for (const { c, seqEvents } of chosen) {
       const d = c.doc;
-      const rawText = seqEvents.map((e) => `[#${e.seq} · ${e.ts} · ${e.kind}]\n${e.text}`).join("\n");
-      const cap = Math.min(rc.maxChunkChars, budget - used - 90);
-      if (cap < 120) break;
-      const win = selectWindow(rawText, query, cap);
+      const rawText = seqEvents.map((e) => `[#${e.seq} · ${e.ts} · ${e.kind}]\n${sanitizePageText(e.text)}`).join("\n");
       const header = `[box ${d.blockId}${d.title ? " · " + d.title : ""} · ${fmtTime(d.createdAt)}${d.from && d.to ? ` · raw #${d.from}–#${d.to}` : ""}]`;
+      const sepLen = pages.length ? 2 : 0;
+      const cap = Math.min(rc.maxChunkChars, budget - used - sepLen - header.length - 2); // real header length, not a 90-char guess (M5)
+      if (cap < 120) continue;
+      const win = selectWindow(rawText, query, cap);
       const pageText = `${header}\n${win.text}`;
-      if (used + pageText.length > budget) continue;
+      if (used + sepLen + pageText.length > budget) continue;
       pages.push({
         sortTs: d.createdAt ?? 0,
         text: pageText,
         meta: { type: "box", blockId: d.blockId, title: d.title ?? null, score: c.score, excerpt: win.excerpt },
       });
-      used += pageText.length;
-      recallPages++;
+      used += sepLen + pageText.length;
     }
 
     if (!pages.length) return { block: "", pages: [] };
@@ -568,10 +669,13 @@ export class LedgerRuntime {
     const sid = String(sessionId ?? "default");
     const rc = this.opts.recall;
     const list = Array.isArray(coreMsgs) ? coreMsgs : [];
-    const visibleKeys = new Set();
+    const visibleCounts = new Map();
     for (const m of list) {
       const content = messageContent(m);
-      if (content) visibleKeys.add(stableKey(m)); // tag-stripped: matches the raw captured key
+      if (content) {
+        const k = stableKey(m); // tag-stripped: matches the raw captured key
+        visibleCounts.set(k, (visibleCounts.get(k) ?? 0) + 1);
+      }
     }
 
     let targetIdx = -1;
@@ -580,14 +684,16 @@ export class LedgerRuntime {
       if (!m || m.role !== "user" || m.contentType !== "text" || typeof m.text !== "string" || !stripAcpTagPrefix(m.text).trim()) continue;
       if (typeof m.id === "string" && m.id.startsWith(FOLD_CARRIER_PREFIX)) continue;
       if (m.summaryOfBlockId) continue;
+      if (isSidecarMessage(m)) continue; // coreToX re-emits the raw sidecar and ignores m.text (M2)
       targetIdx = i;
       break;
     }
 
     const sessCache = (this.augment[sid] ??= {});
-    let cacheChanged = false;
     let freshPages = [];
     let queryUsed = "";
+    let newEntry = null;
+    let newKey = "";
     if (targetIdx >= 0) {
       const m = list[targetIdx];
       const key = stableKey(m);
@@ -597,19 +703,24 @@ export class LedgerRuntime {
         let block = "";
         let pages = [];
         if (query.trim().length >= rc.minQueryChars && rc.budgetChars > 0) {
-          const res = await this._buildBlock(query, sid, visibleKeys);
+          const res = await this._buildBlock(query, sid, visibleCounts);
           block = res.block;
           pages = res.pages;
         }
-        sessCache[key] = block ? { block, at: nowIso(), pages } : { block: "", at: nowIso(), pages: [] };
-        cacheChanged = true;
-        freshPages = pages;
+        // A miss is NOT cached: the wire bytes are identical without a block and the cache
+        // must not grow with every message ever seen (M4).
+        if (block) {
+          newEntry = { block, at: nowIso(), pages };
+          newKey = key;
+          sessCache[key] = newEntry;
+          freshPages = pages;
+        }
       }
     }
 
-    if (cacheChanged) {
+    if (newEntry) {
       try {
-        await atomicWriteJson(this.augmentFile, this.augment);
+        await this._persistAugment(sid, newKey, newEntry);
       } catch (err) {
         log("warn", `[ledger] could not persist the augmentation cache: ${err?.message ?? err}`);
       }
@@ -632,12 +743,45 @@ export class LedgerRuntime {
     for (let i = 0; i < list.length; i++) {
       const m = list[i];
       if (!m || typeof m.text !== "string" || !m.text) continue;
+      if (isSidecarMessage(m)) continue; // m.text is ignored by coreToX for sidecar messages (M2)
       const entry = sessCache[stableKey(m)];
       if (!entry || !entry.block) continue;
       if (out === list) out = list.slice();
       out[i] = { ...m, text: m.text + entry.block };
     }
     return out;
+  }
+
+  /** Persist one augmentation entry: locked read-modify-write; bounded at 2,000 entries per vault (H2/M4). */
+  async _persistAugment(sid, key, entry) {
+    await withLock(path.join(this.locksDir, "augment"), async () => {
+      let disk = (await readJsonFile(this.augmentFile)) ?? {};
+      if (!disk || typeof disk !== "object" || Array.isArray(disk)) disk = {};
+      const sess = (disk[sid] ??= {});
+      if (!(key in sess)) sess[key] = entry;
+      const all = [];
+      for (const [s, m] of Object.entries(disk)) {
+        if (!m || typeof m !== "object" || Array.isArray(m)) continue;
+        for (const [k, e] of Object.entries(m)) all.push([s, k, typeof e?.at === "string" ? Date.parse(e.at) || 0 : 0]);
+      }
+      if (all.length > 2000) {
+        all.sort((a, b) => b[2] - a[2]);
+        const keep = new Map();
+        for (const [s, k] of all.slice(0, 2000)) {
+          if (!keep.has(s)) keep.set(s, new Set());
+          keep.get(s).add(k);
+        }
+        for (const s of Object.keys(disk)) {
+          const ks = keep.get(s);
+          if (!ks) { delete disk[s]; continue; }
+          for (const k of Object.keys(disk[s])) if (!ks.has(k)) delete disk[s][k];
+          if (!Object.keys(disk[s]).length) delete disk[s];
+        }
+      }
+      await atomicWriteJson(this.augmentFile, disk);
+      this.augment = disk;
+      this._augmentMtime = await statMtime(this.augmentFile);
+    });
   }
 
   // ------------------------------------------------------------------- health

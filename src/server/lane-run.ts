@@ -11,6 +11,7 @@
 // outbound protocol without touching this spine.
 
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
+import { isIP } from "node:net";
 import { renderNudgeText } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
 import type { BiliMessage } from "acp-kernel/wire";
@@ -96,7 +97,12 @@ function isLoopbackOrigin(upstreamOrigin: string | undefined): boolean {
     if (!upstreamOrigin) return false;
     let host = "";
     try { host = new URL(upstreamOrigin).hostname.toLowerCase(); } catch { return false; }
-    return host === "localhost" || host === "::1" || host === "[::1]" || /^127\./.test(host);
+    if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+    if (host === "localhost") return true;
+    const fam = isIP(host);
+    if (fam === 4) return host.split(".")[0] === "127";
+    if (fam === 6) return host === "::1" || host === "0:0:0:0:0:0:0:1";
+    return false;
 }
 
 /**
@@ -105,32 +111,43 @@ function isLoopbackOrigin(upstreamOrigin: string | undefined): boolean {
  * at the beginning"). bili keeps client-origin mid-conversation system
  * messages verbatim (#4166), so for a LOOPBACK upstream we re-voice every
  * system message after the first one to role "user" (content untouched). The
- * head system message stays the single one at index 0.
+ * head system message stays the single one at index 0. When the wire level
+ * already carries a system (flowSystem is prepended at index 0), even a
+ * core[0] system message would land at index 1 — so it is re-voiced too.
  */
-function localTemplateSafe(core: BiliMessage[], upstreamOrigin: string | undefined): BiliMessage[] {
+function localTemplateSafe(core: BiliMessage[], upstreamOrigin: string | undefined, hasWireSystem: boolean): BiliMessage[] {
     if (!isLoopbackOrigin(upstreamOrigin)) return core;
-    if (!core.some((m, i) => i > 0 && m && (m as { role?: string }).role === "system")) return core;
-    return core.map((m, i) => (i > 0 && m && (m as { role?: string }).role === "system" ? ({ ...m, role: "user" } as BiliMessage) : m));
+    const from = hasWireSystem ? 0 : 1;
+    if (!core.some((m, i) => i >= from && m && (m as { role?: string }).role === "system")) return core;
+    return core.map((m, i) => {
+        if (i < from || !m || (m as { role?: string }).role !== "system") return m;
+        const { rawOpenaiMessage: _a, rawAnthropicMessage: _b, ...rest } = m as Record<string, unknown>;
+        return { ...rest, role: "user" } as unknown as BiliMessage;
+    });
 }
 
 /**
  * BC: a local model on a loopback upstream has a small window and slow prefill;
  * an agent client like ZCode ships 60+ tool definitions (~86 KB ≈ 20k tokens)
  * which alone blow past the window. For loopback upstreams an oversized
- * tool list (> 8 KB) is dropped from the outbound body (tools + tool_choice).
+ * tool list (> BC_LOCAL_TOOLS_MAX_BYTES, default 8000; 0 disables) is dropped
+ * from the outbound body (tools + tool_choice + Gemini toolConfig).
  * The conversation and system prompt are untouched; the model simply answers
  * without tool calling.
  */
 function localToolsBudget(body: unknown, upstreamOrigin: string | undefined, sessionId: string, log: (level: string, msg: string) => void): void {
     if (!isLoopbackOrigin(upstreamOrigin)) return;
+    const cap = Number(process.env.BC_LOCAL_TOOLS_MAX_BYTES ?? 8000);
+    if (!Number.isFinite(cap) || cap <= 0) return;
     if (!body || typeof body !== "object") return;
-    const b = body as { tools?: unknown; tool_choice?: unknown };
+    const b = body as { tools?: unknown; tool_choice?: unknown; toolConfig?: unknown };
     if (b.tools === undefined) return;
     let size = 0;
     try { size = JSON.stringify(b.tools).length; } catch { return; }
-    if (size <= 8000) return;
+    if (size <= cap) return;
     delete b.tools;
     delete b.tool_choice;
+    delete b.toolConfig;
     log("info", `[${sessionId}] [bc-local] dropped oversized tool list (${Math.round(size / 1024)} KB) for loopback upstream — local model prompt stays small`);
 }
 
@@ -167,7 +184,8 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     // chat templates are strict and their windows small, and they imitate bili's
     // marker protocol — so the ACP surface (render tags, compress prompt, nudge,
     // tool injection) stays OFF for them. The ledger-tripwire layer still runs.
-    const bcLocalLoopback = isLoopbackOrigin(upstreamOrigin);
+    const bcCompatOrigin = a.billingUpstream ?? upstreamOrigin;
+    const bcLocalLoopback = isLoopbackOrigin(bcCompatOrigin);
 
     // Tool-injection suppression is a CLIENT-ENTRY fact (the zed lane rides
     // NDJSON byte-passthrough; handle.ts resolves the wire family and publishes
@@ -476,8 +494,13 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         ledgerInjectOk = !isTitleGen && !isCompactionTrigger && !internalFallback;
         await ledgerSyncBoxes(session, log);
         // BC: "Compress now" from the dashboard — a one-shot nudge for this session.
+        // Only consumed when a nudge can actually do something: local (loopback)
+        // sessions have no compress tool, and a turn with no compressible ranges
+        // has nothing to ask the model to compress.
         try {
-            ledgerManualCompress = !isTitleGen && !isCompactionTrigger && !internalFallback ? await ledgerConsumeCompressNow(sessionId) : false;
+            const eligible = !bcLocalLoopback && injectTools && !isTitleGen && !isCompactionTrigger && !internalFallback;
+            const hasRanges = Array.isArray(turn?.nudge?.compressibleRanges) && turn.nudge.compressibleRanges.length > 0;
+            ledgerManualCompress = eligible && hasRanges ? await ledgerConsumeCompressNow(sessionId) : false;
         } catch { ledgerManualCompress = false; }
         nudge = pipeline.nudge;
         processedMessages = pipeline.processedMessages;
@@ -684,9 +707,9 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     // BC ledger: forced uncompression — pages from the ledger are appended to the
     // newest user message (and cached blocks re-applied to earlier ones) on a
     // COPY of the core; bili's own view/record stays untouched.
-    const wireCore = localTemplateSafe((await ledgerApplyPages((processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], { sessionId, enabled: ledgerInjectOk, log })) as BiliMessage[], upstreamOrigin);
+    const wireCore = localTemplateSafe((await ledgerApplyPages((processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], { sessionId, enabled: ledgerInjectOk, log })) as BiliMessage[], bcCompatOrigin, !!(flowSystem && flowSystem.length > 0));
     const rebuilt = outA.toWire({ core: wireCore, flowSystem, cacheMarks, nudgeText, model, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, strictEchoArmed, log, laneState, relay: relayDecision, headers: req.headers, billingUpstream: a.billingUpstream, identity: a.identity });
-    localToolsBudget(rebuilt, a.billingUpstream ?? upstreamOrigin, sessionId, log);
+    localToolsBudget(rebuilt, bcCompatOrigin, sessionId, log);
     if (outA.clampPath) {
         const path = outA.clampPath(parsed);
         if (path !== undefined) {

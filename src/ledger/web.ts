@@ -5,29 +5,42 @@
 //   POST /__bili/ledger/auto-compact        { on: true|false }  -> compress.injectNudge in the bili config
 //   POST /__bili/ledger/compress-now        { session }         -> one-shot compression nudge for that session
 
-import { readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
+import { readFileSync } from "node:fs";
+import { applyEdits, modify } from "jsonc-parser";
 import { configFile } from "../paths.js";
-import { loadOptions } from "../config.js";
+import { loadOptions, parseBiliConfig } from "../config.js";
 import { getLedgerRuntime } from "./hooks.js";
+import { atomicWriteFile } from "./util.js";
 
 function sendJson(res, code, obj) {
   res.writeHead(code, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
   res.end(JSON.stringify(obj));
 }
 
-async function readBody(req) {
+const MAX_BODY_BYTES = 65536;
+
+async function readBody(req, maxBytes = MAX_BODY_BYTES) {
   let body = "";
-  for await (const chunk of req) body += chunk;
+  let size = 0;
+  for await (const chunk of req) {
+    size += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
+    if (size > maxBytes) {
+      const err = new Error("request body too large");
+      err.code = "BODY_TOO_LARGE";
+      throw err;
+    }
+    body += chunk;
+  }
   return body;
 }
 
-/** Current Auto-compact state: compress.injectNudge in the bili config (unset = true, bili's default). */
+/** Current Auto-compact state: compress.injectNudge in the bili config (unset = true, bili's default). JSONC-tolerant. */
 export function readAutoCompact() {
   const file = configFile();
   try {
     const text = readFileSync(file, "utf8").replace(/^\uFEFF/, "");
-    const obj = JSON.parse(text);
-    const v = obj && obj.compress && typeof obj.compress === "object" ? obj.compress.injectNudge : undefined;
+    const obj = parseBiliConfig(text);
+    const v = obj && typeof obj === "object" && obj.compress && typeof obj.compress === "object" ? obj.compress.injectNudge : undefined;
     if (typeof v === "boolean") return { value: v, source: "file", file };
     return { value: true, source: "default", file };
   } catch (err) {
@@ -67,10 +80,13 @@ export async function sendLedgerData(res, url) {
   });
 }
 
-/** POST /__bili/ledger/auto-compact  { on }  — writes compress.injectNudge and hot-applies opts.compress. */
+/** POST /__bili/ledger/auto-compact  { on }  — writes compress.injectNudge (JSONC-preserving) and hot-applies opts.compress. */
 export async function handleAutoCompact(req, res, opts) {
   let body;
-  try { body = JSON.parse((await readBody(req)) || "{}"); } catch { return sendJson(res, 400, { ok: false, error: "body must be JSON" }); }
+  try { body = JSON.parse((await readBody(req)) || "{}"); } catch (err) {
+    if (err?.code === "BODY_TOO_LARGE") return sendJson(res, 413, { ok: false, error: "request body too large" });
+    return sendJson(res, 400, { ok: false, error: "body must be JSON" });
+  }
   const on = body?.on;
   if (typeof on !== "boolean") return sendJson(res, 400, { ok: false, error: 'body must be {"on": true|false}' });
   const file = configFile();
@@ -81,24 +97,24 @@ export async function handleAutoCompact(req, res, opts) {
     return sendJson(res, 200, { ok: false, error: "cannot read " + file + ": " + (err?.message ?? err) });
   }
   const bom = text.startsWith("\uFEFF") ? "\uFEFF" : "";
+  const plain = text.replace(/^\uFEFF/, "");
   let obj;
   try {
-    obj = JSON.parse(text.replace(/^\uFEFF/, ""));
+    obj = parseBiliConfig(plain);
   } catch (err) {
-    return sendJson(res, 200, { ok: false, error: "config is not plain JSON: " + (err?.message ?? err) });
+    return sendJson(res, 200, { ok: false, error: "invalid config JSON: " + (err?.message ?? err) });
   }
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return sendJson(res, 200, { ok: false, error: "config top level is not an object" });
-  if (obj.compress !== undefined && (obj.compress === null || typeof obj.compress !== "object" || Array.isArray(obj.compress))) {
+  const comp = obj.compress;
+  if (comp !== undefined && (comp === null || typeof comp !== "object" || Array.isArray(comp))) {
     return sendJson(res, 200, { ok: false, error: '"compress" in the config is not an object' });
   }
-  obj.compress = { ...(obj.compress ?? {}), injectNudge: on };
-  const after = bom + JSON.stringify(obj, null, 2) + (text.endsWith("\n") ? "\n" : "");
-  const tmp = file + ".bc-tmp-" + process.pid + "-" + Date.now();
+  // jsonc-parser modify+applyEdits preserve comments, trailing commas and formatting.
+  const edits = modify(plain, ["compress", "injectNudge"], on, { formattingOptions: { insertSpaces: true, tabSize: 2, eol: "\n" } });
+  const after = bom + applyEdits(plain, edits);
   try {
-    writeFileSync(tmp, after, { flag: "wx" });
-    renameSync(tmp, file);
+    await atomicWriteFile(file, after);
   } catch (err) {
-    try { unlinkSync(tmp); } catch { /* ignore */ }
     return sendJson(res, 200, { ok: false, error: "could not write " + file + ": " + (err?.message ?? err) });
   }
   // Hot-apply to the running proxy (the same thing bili's own config PUT does).
@@ -114,7 +130,10 @@ export async function handleAutoCompact(req, res, opts) {
 /** POST /__bili/ledger/compress-now  { session } */
 export async function handleCompressNow(req, res) {
   let body;
-  try { body = JSON.parse((await readBody(req)) || "{}"); } catch { return sendJson(res, 400, { ok: false, error: "body must be JSON" }); }
+  try { body = JSON.parse((await readBody(req)) || "{}"); } catch (err) {
+    if (err?.code === "BODY_TOO_LARGE") return sendJson(res, 413, { ok: false, error: "request body too large" });
+    return sendJson(res, 400, { ok: false, error: "body must be JSON" });
+  }
   const session = typeof body?.session === "string" && body.session.trim() ? body.session.trim() : null;
   if (!session) return sendJson(res, 400, { ok: false, error: "session is required" });
   const rt = await getLedgerRuntime();
@@ -228,7 +247,7 @@ function render() {
     '<div class="card"><div class="k">Boxes</div><div class="v">' + ((h.boxes || []).length) + '</div></div>' +
     '<div class="card"><div class="k">Recalls</div><div class="v">' + (h.recalls || 0) + '</div></div>' +
     '<div class="card"><div class="k">Auto-compact</div><div class="v ' + (a.value === false ? 'good' : '') + '">' + (a.value === true ? 'ON' : a.value === false ? 'MANUAL' : '?') + '</div></div>';
-  document.getElementById('legend').textContent = 'Session ' + (d.session || '(none)') + '  ·  ' + (h.messages || 0) + ' raw messages (' + (h.rawChars || 0) + ' chars), ' + (h.darkMessages || 0) + ' not in any box  ·  vault: ' + (d.vault || '') + '  ·  ' + esc(d.autoCompact && d.autoCompact.source === 'file' ? 'auto-compact from config file' : (d.autoCompact && d.autoCompact.source) || '');
+  document.getElementById('legend').textContent = 'Session ' + (d.session || '(none)') + '  ·  ' + (h.messages || 0) + ' raw messages (' + (h.rawChars || 0) + ' chars), ' + (h.darkMessages || 0) + ' not in any box  ·  vault: ' + (d.vault || '') + '  ·  ' + (d.autoCompact && d.autoCompact.source === 'file' ? 'auto-compact from config file' : (d.autoCompact && d.autoCompact.source) || '');
   var boxes = d.diary || [];
   var diary = document.getElementById('diary');
   if (!boxes.length) {
@@ -244,9 +263,9 @@ function render() {
       '<span class="arrow">▸</span>' +
       '<span class="btime">' + hhmm(b.createdAt) + '</span>' +
       '<span class="btitle">' + esc(b.title || '(untitled)') + '</span>' +
-      (b.from && b.to ? '<span class="chip">raw #' + b.from + '–#' + b.to + ' · ' + (b.raw ? b.raw.length : 0) + ' msg</span>' : '<span class="chip">no raw mapping</span>') +
+      (b.from && b.to ? '<span class="chip">raw #' + esc(b.from) + '–#' + esc(b.to) + ' · ' + esc(b.raw ? b.raw.length : 0) + ' msg</span>' : '<span class="chip">no raw mapping</span>') +
       (b.dropped && b.dropped.length ? '<span class="chip warn">⚠ dropped: ' + esc(b.dropped.join(', ')) + '</span>' : '') +
-      (b.recalled ? '<span class="chip rec">recalled ' + b.recalled + '×</span>' : '') +
+      (b.recalled ? '<span class="chip rec">recalled ' + esc(b.recalled) + '×</span>' : '') +
       (b.active === false ? '<span class="chip off">inactive</span>' : '') +
       '</summary><div class="body"><div class="summary">' + esc(b.summary || '') + '</div><div class="raw">';
     var raw = b.raw || [];

@@ -129,24 +129,33 @@ export async function atomicWriteJson(filePath, obj) {
 
 /**
  * Serialize writers with a lock directory (`mkdir` is atomic). A lock older
- * than `staleMs` (a crashed writer) is removed automatically.
+ * than `staleMs` (a crashed writer) is stolen automatically. Each holder writes
+ * a random token into owner.json: a stale lock is stolen by atomically renaming
+ * it away first, and the finally block only removes the lock if the owner token
+ * is still ours (a holder that stalled past staleMs cannot delete a new holder's
+ * lock).
  */
 export async function withLock(lockDir, fn, { timeoutMs = 10000, staleMs = 60000, pollMs = 20 } = {}) {
   await fs.mkdir(path.dirname(lockDir), { recursive: true });
   const started = Date.now();
+  const token = `${process.pid}-${randomBytes(8).toString('hex')}`;
   for (;;) {
     try {
       await fs.mkdir(lockDir);
-      await fs.writeFile(path.join(lockDir, 'owner.json'), JSON.stringify({ pid: process.pid, at: nowIso() })).catch(() => {});
+      await fs.writeFile(path.join(lockDir, 'owner.json'), JSON.stringify({ pid: process.pid, token, at: nowIso() })).catch(() => {});
       break;
     } catch (err) {
       if (err.code !== 'EEXIST') throw err;
-      let stale = true;
+      let stale = false;
       try {
         const st = await fs.stat(lockDir);
         stale = Date.now() - st.mtimeMs > staleMs;
       } catch { /* vanished between mkdir and stat: just retry */ }
-      if (stale) { await fs.rm(lockDir, { recursive: true, force: true }).catch(() => {}); continue; }
+      if (stale) {
+        const trash = `${lockDir}.stale-${randomBytes(4).toString('hex')}`;
+        await fs.rename(lockDir, trash).then(() => fs.rm(trash, { recursive: true, force: true })).catch(() => {});
+        continue;
+      }
       if (Date.now() - started > timeoutMs) throw new Error(`Timed out waiting for lock: ${lockDir}`);
       await sleep(pollMs);
     }
@@ -154,7 +163,11 @@ export async function withLock(lockDir, fn, { timeoutMs = 10000, staleMs = 60000
   try {
     return await fn();
   } finally {
-    await fs.rm(lockDir, { recursive: true, force: true }).catch(() => {});
+    let cur = null;
+    try {
+      cur = JSON.parse(await fs.readFile(path.join(lockDir, 'owner.json'), 'utf8'));
+    } catch { cur = null; }
+    if (cur && cur.token === token) await fs.rm(lockDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 

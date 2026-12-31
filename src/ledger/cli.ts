@@ -11,7 +11,8 @@ const USAGE = `bc ledger — inspect the ledger-tripwire memory
   bc ledger diary [session] [--raw] the Memory Diary: boxes in time order (--raw expands their messages)
   bc ledger search <query>          keyword search over the raw ledger
   bc ledger get <seq|id>            print one raw event
-  bc ledger recall <query>          simulate the tripwire for a question (scores + gate)
+  bc ledger recover                 re-attach the head pointer to a valid note chain (after a partial restore)
+  bc ledger recall <query>          simulate the tripwire for a question (scores + gate; never writes)
   bc ledger concept list | add <name> [aliases...] | remove <name>
 `;
 
@@ -152,15 +153,24 @@ export async function runLedgerCommand(args: string[]): Promise<number> {
       const scored = rt._scoreDocs(q, sid);
       if (!scored.length) line("(below the tripwire floor — nothing would fire)");
       for (const c of scored) {
+        const aliases = rt._aliasHits(c.doc, q);
         const gate = await rt.verifier.verify({ query: q, event: { text: c.doc.text } });
-        line(`candidate box #${c.doc.blockId}  score ${c.score}  vector ${c.parts.vector} terms ${c.parts.terms} phrase ${c.parts.phrase}  gate ${gate.ok ? "PASS" : "reject"} (${gate.reason})`);
+        line(`candidate box #${c.doc.blockId}  score ${c.score}  vector ${c.parts.vector} terms ${c.parts.terms} phrase ${c.parts.phrase}${aliases.length ? "  alias +0.15 (" + aliases.join(", ") + ")" : ""}  gate ${gate.ok ? "PASS" : "reject"} (${gate.reason})`);
       }
       if (scored.length) {
-        const built = await rt._buildBlock(q, sid, new Set());
+        const built = await rt._buildBlock(q, sid, new Map(), { learn: false }); // simulation: never touches learned.json
         line("");
         line(built.block || "(no pages within budget)");
       }
       return 0;
+    }
+    if (sub === "recover") {
+      const actions = await rt.ledger.recover();
+      if (!actions.length) line("[ok] nothing to recover — the head pointer already matches the notes");
+      else for (const a of actions) line(`[recover] ${a.action}${a.seq ? ` #${a.seq}` : ""}${a.id ? ` ${a.id}` : ""}${a.file ? ` (${a.file})` : ""}`);
+      const v = await rt.ledger.verify();
+      line(`verify: ${v.ok ? "ok" : "FAILED"} (${v.checked} events, head #${v.head.seq})`);
+      return v.ok ? 0 : 1;
     }
     if (sub === "concept") {
       const action = rest[0];
