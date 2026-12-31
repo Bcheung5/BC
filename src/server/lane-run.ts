@@ -92,6 +92,48 @@ export function resolveFlowSystemFromTable(input: {
     return "";
 }
 
+function isLoopbackOrigin(upstreamOrigin: string | undefined): boolean {
+    if (!upstreamOrigin) return false;
+    let host = "";
+    try { host = new URL(upstreamOrigin).hostname.toLowerCase(); } catch { return false; }
+    return host === "localhost" || host === "::1" || host === "[::1]" || /^127\./.test(host);
+}
+
+/**
+ * BC: local-model chat templates (Qwen family served by LM Studio / llama.cpp)
+ * reject any "system" message that is not at index 0 ("System message must be
+ * at the beginning"). bili keeps client-origin mid-conversation system
+ * messages verbatim (#4166), so for a LOOPBACK upstream we re-voice every
+ * system message after the first one to role "user" (content untouched). The
+ * head system message stays the single one at index 0.
+ */
+function localTemplateSafe(core: BiliMessage[], upstreamOrigin: string | undefined): BiliMessage[] {
+    if (!isLoopbackOrigin(upstreamOrigin)) return core;
+    if (!core.some((m, i) => i > 0 && m && (m as { role?: string }).role === "system")) return core;
+    return core.map((m, i) => (i > 0 && m && (m as { role?: string }).role === "system" ? ({ ...m, role: "user" } as BiliMessage) : m));
+}
+
+/**
+ * BC: a local model on a loopback upstream has a small window and slow prefill;
+ * an agent client like ZCode ships 60+ tool definitions (~86 KB ≈ 20k tokens)
+ * which alone blow past the window. For loopback upstreams an oversized
+ * tool list (> 8 KB) is dropped from the outbound body (tools + tool_choice).
+ * The conversation and system prompt are untouched; the model simply answers
+ * without tool calling.
+ */
+function localToolsBudget(body: unknown, upstreamOrigin: string | undefined, sessionId: string, log: (level: string, msg: string) => void): void {
+    if (!isLoopbackOrigin(upstreamOrigin)) return;
+    if (!body || typeof body !== "object") return;
+    const b = body as { tools?: unknown; tool_choice?: unknown };
+    if (b.tools === undefined) return;
+    let size = 0;
+    try { size = JSON.stringify(b.tools).length; } catch { return; }
+    if (size <= 8000) return;
+    delete b.tools;
+    delete b.tool_choice;
+    log("info", `[${sessionId}] [bc-local] dropped oversized tool list (${Math.round(size / 1024)} KB) for loopback upstream — local model prompt stays small`);
+}
+
 /** The single lane spine. `inbound` selects the wire->core conversion +
  *  conversation metadata; `outbound` selects the core->wire conversion +
  *  tools/budget/decision injection. Everything else is protocol-agnostic and
@@ -636,8 +678,9 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     // BC ledger: forced uncompression — pages from the ledger are appended to the
     // newest user message (and cached blocks re-applied to earlier ones) on a
     // COPY of the core; bili's own view/record stays untouched.
-    const wireCore = (await ledgerApplyPages((processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], { sessionId, enabled: ledgerInjectOk, log })) as BiliMessage[];
+    const wireCore = localTemplateSafe((await ledgerApplyPages((processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], { sessionId, enabled: ledgerInjectOk, log })) as BiliMessage[], upstreamOrigin);
     const rebuilt = outA.toWire({ core: wireCore, flowSystem, cacheMarks, nudgeText, model, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, strictEchoArmed, log, laneState, relay: relayDecision, headers: req.headers, billingUpstream: a.billingUpstream, identity: a.identity });
+    localToolsBudget(rebuilt, a.billingUpstream ?? upstreamOrigin, sessionId, log);
     if (outA.clampPath) {
         const path = outA.clampPath(parsed);
         if (path !== undefined) {
