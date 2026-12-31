@@ -54,7 +54,7 @@ import { readFlowSystem } from "../storage/egress-serve.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
 import type { Prepared } from "../server.js";
 import type { CacheMarksOutcome, LaneArgs, LanePreparedExtra, LaneRelayDecision } from "./lane-runtime.js";
-import { ledgerApplyPages, ledgerCapture, ledgerRegisterAlias, ledgerSyncBoxes } from "../ledger/hooks.js";
+import { ledgerApplyPages, ledgerCapture, ledgerConsumeCompressNow, ledgerRegisterAlias, ledgerSyncBoxes } from "../ledger/hooks.js";
 
 // #9376: the two decisions of the system-head seam, extracted as pure
 // functions so the contract is directly pinnable without a full lane run
@@ -177,6 +177,8 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     let cacheMarks: CacheMarksOutcome | undefined;
     // BC ledger: whether the outbound request may receive ledger pages this turn.
     let ledgerInjectOk = true;
+    // BC: one-shot "Compress now" request from the dashboard (set inside the try).
+    let ledgerManualCompress = false;
 
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
     try {
@@ -425,6 +427,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // decide whether this turn may carry ledger pages (not on side requests).
         ledgerInjectOk = !isTitleGen && !isCompactionTrigger && !internalFallback;
         await ledgerSyncBoxes(session, log);
+        // BC: "Compress now" from the dashboard — a one-shot nudge for this session.
+        try {
+            ledgerManualCompress = !isTitleGen && !isCompactionTrigger && !internalFallback ? await ledgerConsumeCompressNow(sessionId) : false;
+        } catch { ledgerManualCompress = false; }
         nudge = pipeline.nudge;
         processedMessages = pipeline.processedMessages;
         snapFlush = pipeline.snapFlush;
@@ -515,8 +521,9 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         }
 
         // Nudge — protocol-agnostic decision; the outbound adapter places the text.
-        if (willInjectNudge && turn.nudge) {
-            const useDecide = decide !== undefined && turn.nudge.tier === 1 && turn.nudge.breakdown.emergencyOverride !== 1;
+        // BC: a dashboard "Compress now" request forces the nudge on this turn.
+        if ((willInjectNudge || ledgerManualCompress) && turn.nudge) {
+            const useDecide = !ledgerManualCompress && decide !== undefined && turn.nudge.tier === 1 && turn.nudge.breakdown.emergencyOverride !== 1;
             // #9444: which injection arm fired — drives the observability event kind
             // (fallback / directive / advisory). Re-wired after #9174 (1578d3fa8)
             // dropped the thick lane adapters' nudgePostInject hooks without

@@ -149,6 +149,9 @@ export class LedgerRuntime {
     this.verifier = new HeuristicVerifier({ concepts: this.concepts, minSharedTerms: 2 });
     this.augment = (await readJsonFile(this.augmentFile)) ?? {};
     if (!this.augment || typeof this.augment !== "object" || Array.isArray(this.augment)) this.augment = {};
+    this.learnedFile = path.join(this.vault, "learned.json");
+    this.learned = (await readJsonFile(this.learnedFile)) ?? {}; // blockId -> { phrase: count } (auto-learned synonyms)
+    if (!this.learned || typeof this.learned !== "object" || Array.isArray(this.learned)) this.learned = {};
     this.events = [];
     this.eventBySeq = new Map();
     this.captured = new Map(); // `${sid}\0${key}` -> occurrences captured
@@ -352,6 +355,77 @@ export class LedgerRuntime {
     return { added };
   }
 
+  // ------------------------------------------------------ learned synonyms
+
+  /** Phrases that queries used for this box without the box text containing them, learned on recall. */
+  _aliasHits(doc, query) {
+    const bucket = this.learned?.[doc.blockId];
+    if (!bucket) return [];
+    const q = ` ${String(query).toLowerCase().replace(/\s+/g, " ")} `;
+    return Object.entries(bucket)
+      .filter(([p, n]) => n >= 2 && q.includes(` ${p} `))
+      .map(([p]) => p);
+  }
+
+  /**
+   * Auto-learned synonyms: a phrase the user typed in a query that recalled this
+   * box, where the box's own text does not contain the phrase, is remembered as
+   * a phrase for that box. After it has shown up twice it counts as an alias
+   * (a future query with just that phrase then scores the box as a match).
+   */
+  async _learnFromRecall(query, chosen) {
+    const tokens = contentTokens(query).filter((t) => t.length >= 3 && !isNumberToken(t) && /^[a-z][a-z'-]+$/.test(t));
+    if (tokens.length < 2) return;
+    const phrases = [];
+    for (let i = 0; i + 1 < tokens.length; i++) {
+      const p = `${tokens[i]} ${tokens[i + 1]}`;
+      if (p.length >= 6) phrases.push(p);
+    }
+    if (!phrases.length) return;
+    let changed = false;
+    for (const { c } of chosen) {
+      const d = c.doc;
+      const textLower = ` ${String(d.text).toLowerCase().replace(/\s+/g, " ")} `;
+      const bucket = (this.learned[d.blockId] ??= {});
+      for (const p of phrases) {
+        if (textLower.includes(` ${p} `)) continue; // already in the box text: not a new synonym
+        bucket[p] = (bucket[p] ?? 0) + 1;
+        changed = true;
+      }
+    }
+    if (changed) {
+      try {
+        await atomicWriteJson(this.learnedFile, this.learned);
+      } catch { /* best effort */ }
+    }
+  }
+
+  // ---------------------------------------------------- manual compress flags
+
+  /** "Compress now" from the dashboard: the next request of this session carries a compression nudge. */
+  async requestCompressNow(sessionId) {
+    const sid = String(sessionId ?? "default");
+    const file = path.join(this.vault, "compress-requests.json");
+    let data = {};
+    try { data = JSON.parse(await fs.readFile(file, "utf8")) || {}; } catch { data = {}; }
+    data[sid] = Date.now();
+    await atomicWriteJson(file, data);
+    return { session: sid, at: data[sid] };
+  }
+
+  /** True once, when a pending "compress now" request for this session exists. */
+  async consumeCompressNow(sessionId) {
+    const sid = String(sessionId ?? "default");
+    const file = path.join(this.vault, "compress-requests.json");
+    let data;
+    try { data = JSON.parse(await fs.readFile(file, "utf8")) || {}; } catch { return false; }
+    const at = data[sid];
+    if (!at) return false;
+    delete data[sid];
+    try { await atomicWriteJson(file, data); } catch { /* best effort */ }
+    return Date.now() - Number(at) < 30 * 60 * 1000; // stale requests expire after 30 minutes
+  }
+
   // ------------------------------------------------------------------- recall
 
   _scoreDocs(query, sid) {
@@ -375,14 +449,20 @@ export class LedgerRuntime {
         const tf = d.tf.get(t);
         if (tf) covered += Math.min(1, sat(tf, d.len));
       }
-      const terms = Math.min(1, covered / queryTerms.length);
-      const phrase = queryBigrams.length ? queryBigrams.filter((h) => d.bg.has(h)).length / queryBigrams.length : 0;
+      let terms = Math.min(1, covered / queryTerms.length);
+      let phrase = queryBigrams.length ? queryBigrams.filter((h) => d.bg.has(h)).length / queryBigrams.length : 0;
+      const aliasHits = this._aliasHits(d, query);
+      if (aliasHits.length) {
+        // a learned synonym for this box: treat it as a strong keyword match
+        terms = Math.max(terms, 0.5);
+        phrase = Math.max(phrase, 0.5);
+      }
       const keyword = (1 - WEIGHTS.phraseWeight) * terms + WEIGHTS.phraseWeight * phrase;
       const vector = cosine(qvec, d.vec);
       let score = WEIGHTS.wVector * vector + WEIGHTS.wBm25 * keyword;
       const ageDays = (now - (d.createdAt ?? now)) / 86400000;
       score *= decayFactor(ageDays, WEIGHTS.halfLifeDays, WEIGHTS.decayFloor);
-      if (score >= this.opts.recall.floor) out.push({ doc: d, score: r3(score), parts: { vector: r3(vector), terms: r3(terms), phrase: r3(phrase) } });
+      if (score >= this.opts.recall.floor) out.push({ doc: d, score: r3(score), parts: { vector: r3(vector), terms: r3(terms), phrase: r3(phrase), alias: aliasHits.length } });
     }
     out.sort((a, b) => {
       const diff = b.score - a.score;
@@ -410,7 +490,8 @@ export class LedgerRuntime {
       const seqEvents = d.rawSeqs.map((s) => this.eventBySeq.get(s)).filter(Boolean);
       // A box whose raw messages are all visible in the window needs no page.
       if (seqEvents.length && seqEvents.every((e) => visibleKeys.has(e.meta?.key))) continue;
-      if (rc.gate) {
+      const aliasHits = this._aliasHits(d, query);
+      if (rc.gate && !aliasHits.length) {
         const gate = await this.verifier.verify({ query, event: { text: d.text } });
         if (!gate.ok) continue;
       }
@@ -418,6 +499,7 @@ export class LedgerRuntime {
     }
     const includedSeqs = new Set();
     for (const x of chosen) for (const e of x.seqEvents) includedSeqs.add(e.seq);
+    if (chosen.length) await this._learnFromRecall(query, chosen);
 
     // 2) fresh slot: the newest raw messages of this chat that the model can no
     // longer see and that no recalled box already brings back.

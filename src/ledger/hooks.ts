@@ -85,3 +85,21 @@ export async function ledgerApplyPages(core, { sessionId, enabled = true, log = 
     return core;
   }
 }
+
+/** Dashboard "Compress now": mark the session so its next request carries a compression nudge. */
+export async function ledgerRequestCompressNow(sessionId) {
+  try {
+    const rt = await getLedgerRuntime();
+    if (rt) return await rt.requestCompressNow(sessionId);
+  } catch { /* ignore */ }
+  return null;
+}
+
+/** True once if "Compress now" was pressed for this session. */
+export async function ledgerConsumeCompressNow(sessionId) {
+  try {
+    const rt = await getLedgerRuntime();
+    if (rt) return await rt.consumeCompressNow(sessionId);
+  } catch { /* ignore */ }
+  return false;
+}
