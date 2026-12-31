@@ -1,4 +1,20 @@
-# billion-context
+# BC
+
+**BC** is a fork of [billion-context](https://github.com/ranxianglei/billion-context). It keeps
+everything bili does — compression, proxy, launchers, web panel — and adds a ledger-tripwire
+memory: every chat is captured raw, compression blocks are kept as dated boxes, and old boxes are
+**uncompressed** (raw text re-attached) whenever a tripwire fires. Command: `bc` (upstream: `bili`).
+
+- This fork: https://github.com/Bcheung5/BC · upstream: https://github.com/ranxianglei/billion-context
+- License: MIT — see [LICENSE](./LICENSE).
+- **Attribution (as the license requires):** this product uses **billion-context** and
+  **acp-kernel** (https://github.com/ranxianglei/acp-kernel), © 2026 ranxianglei.
+
+The upstream documentation follows unchanged below.
+
+---
+
+# billion-context (upstream)
 
 <p align="center"><a href="./README.md">English</a> | <a href="./README.zh-CN.md">中文</a> | <a href="./README.ja.md">日本語</a> | <a href="./README.ko.md">한국어</a></p>
 

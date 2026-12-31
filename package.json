@@ -1,7 +1,7 @@
 {
-  "name": "billion-context",
-  "version": "0.1.219",
-  "description": "A context-compression plugin \u2014 small context windows (a 100K context is enough), 5x fewer tokens, month-long single sessions (billions of tokens), and compression quality \u2014 for all agents: pi, OpenCode, Codex, Claude Code, and more. billion-context is all you need.",
+  "name": "bc",
+  "version": "0.1.219-bc.1",
+  "description": "BC \u2014 a fork of billion-context with a ledger-tripwire memory: every chat is captured, compression blocks are remembered, and relevant raw history is attached automatically. (Upstream: billion-context by ranxianglei.)",
   "type": "module",
   "main": "dist/index.js",
   "exports": {
@@ -15,8 +15,8 @@
     "./client": "./dist/agent/dsh-native-client.js"
   },
   "bin": {
-    "bili": "./dist/index.js",
-    "bili-proxy": "./dist/index.js"
+    "bc": "./dist/index.js",
+    "bc-proxy": "./dist/index.js"
   },
   "scripts": {
     "build": "npm --prefix kernel run build && npm --prefix pi-subagents run build && tsup && node scripts/write-build-info.mjs && node scripts/check-dist-import-annotations.mjs && node scripts/check-dist-external.mjs",
@@ -52,14 +52,14 @@
     "pi-package"
   ],
   "license": "MIT",
-  "author": "ranxianglei",
+  "author": "Bcheung5 (fork of billion-context by ranxianglei)",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/ranxianglei/billion-context.git"
+    "url": "git+https://github.com/Bcheung5/BC.git"
   },
-  "homepage": "https://github.com/ranxianglei/billion-context#readme",
+  "homepage": "https://github.com/Bcheung5/BC#readme",
   "bugs": {
-    "url": "https://github.com/ranxianglei/billion-context/issues"
+    "url": "https://github.com/Bcheung5/BC/issues"
   },
   "dependencies": {
     "mysql2": "^3.15.3",

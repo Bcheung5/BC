@@ -68,7 +68,8 @@ import { renderJson, renderText, runDiff } from "./acp-cache-diff.js";
 import { fixDshLedgers, renderDoctorReport, renderLedgerFixReport, runDoctor } from "./doctor.js";
 import { VERSION, PACKAGE_NAME, BUILD_COMMIT, BUILD_INFO, buildLine, describeChannel } from "./version.js";
 
-const HELP = `bili ${VERSION} — billion-context proxy
+// BC: the help text below is upstream bili's; the fork presents itself as `bc`.
+const HELP = `bili ${VERSION} — BC (a fork of billion-context, with a ledger-tripwire memory)
 
 Usage:
   bili [start] [options]           start the proxy (default: reads ${defaultConfigFile()})
@@ -256,8 +257,8 @@ Config: ${defaultConfigFile()}
   Set port/host/debug/providers/compress/autoUpdate there. See README §Configuration.
   Env vars (ACP_*, BILI_*) also work and override the file; CLI flags win.
 
-Docs: https://github.com/ranxianglei/billion-context
-`;
+Docs: https://github.com/Bcheung5/BC   (upstream: https://github.com/ranxianglei/billion-context)
+`.replace(/\bbili\b/g, "bc");
 
 type Parsed = {
     command: "start" | "update" | "pin" | "unpin" | "install" | "doctor" | "help" | "version" | "launch" | "test" | "export" | "plugin-register" | "mcp" | "plugin" | "acp-cache" | "sessions" | "storage" | "pack";
