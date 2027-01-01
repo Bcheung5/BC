@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import http from "node:http";
 import net from "node:net";
 import { promises as fs } from "node:fs";
@@ -12,7 +12,28 @@ const REPO = path.resolve(import.meta.dirname, "..");
 const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "bc-ui-"));
 const vault = path.join(tmp, "vault");
 const cfg = path.join(tmp, "bc-config.json");
-await fs.writeFile(cfg, JSON.stringify({ ledger: { vault }, providers: {} }));
+
+// mock Archivist side-AI (OpenAI-compatible /v1/chat/completions)
+const archHits: string[] = [];
+const archServer = http.createServer((req, res) => {
+  let b = "";
+  req.on("data", (c) => (b += c));
+  req.on("end", () => {
+    archHits.push(b);
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: JSON.stringify({
+      new_decisions: [{ topic: "trading", statement: "Max position is 2% of equity; the thin-book fill saw 3.1% slippage.", source_seqs: [1, 2] }],
+      supersede: [],
+      box_rollup: { title: "Thin-book ETH perp fill", summary: "Filled an ETH perp into a thin book during the 14:30 vacuum with 3.1% slippage; max position 2% of equity.", source_seqs: [1, 2] },
+    }) } }] }));
+  });
+});
+await new Promise<void>((r) => archServer.listen(0, "127.0.0.1", r));
+const archPort = (archServer.address() as any).port;
+await fs.writeFile(cfg, JSON.stringify({
+  ledger: { vault, archivist: { enabled: true, baseUrl: `http://127.0.0.1:${archPort}/v1`, model: "mock-arch", autoGit: true, idleMs: 30000 } },
+  providers: {},
+}));
 
 // seed the vault: a captured conversation + one box + a recall-driven query
 const rt0 = await LedgerRuntime.open(resolveLedgerOptions({ ledger: { vault } }, {}));
@@ -120,6 +141,28 @@ try {
   const last = sent[sent.length - 1];
   assert.ok(!String(last.content).includes("efficiency nudge"), "no compress() nudge was injected on the loopback session");
   console.log("last upstream message (first 200):", String(last.content).slice(0, 200).replace(/\n/g, " "));
+
+  // 5) Archivist: "Consolidate now" button + endpoint → decision + STATE.md + git commit
+  assert.ok((await (await fetch(`${base}/__bili/ledger`)).text()).includes("Consolidate now"), "Consolidate now button present");
+  const pre = await (await fetch(`${base}/__bili/ledger/data`)).json();
+  assert.equal(pre.archivist.configured, true);
+  assert.equal(pre.decisions.active, 0);
+  const cons = await (await fetch(`${base}/__bili/ledger/consolidate`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).json();
+  console.log("consolidate:", JSON.stringify({ ok: cons.ok, newDecisions: cons.newDecisions, superseded: cons.superseded, rollup: cons.rollup, git: cons.git }));
+  assert.equal(cons.ok, true, JSON.stringify(cons));
+  assert.equal(cons.newDecisions, 1);
+  assert.equal(archHits.length, 1, "side model called once");
+  assert.ok(cons.rollup && String(cons.rollup).startsWith("rollup-1-2"), "rollup box created for the batch");
+  const stateMd = await fs.readFile(path.join(vault, "STATE.md"), "utf8");
+  assert.ok(stateMd.includes("# BC project state") && stateMd.includes("## trading") && stateMd.includes("Max position is 2% of equity"));
+  const gitLog = await new Promise<string>((resolve, reject) => execFile("git", ["-C", vault, "log", "--oneline", "-1"], (e, out) => (e ? reject(e) : resolve(String(out)))));
+  assert.ok(gitLog.includes("bc: consolidate up to #3"), gitLog);
+  const post = await (await fetch(`${base}/__bili/ledger/data`)).json();
+  assert.equal(post.decisions.active, 1);
+  assert.equal(post.archivist.pending, 0);
+  const cons2 = await (await fetch(`${base}/__bili/ledger/consolidate`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).json();
+  assert.equal(cons2.ok, true);
+  assert.equal(cons2.skipped, "no-new-messages");
   console.log("UI OK");
 } catch (err) {
   console.error("UI FAILED:", err);
@@ -129,6 +172,7 @@ try {
   try { proc.kill(); } catch {}
   await new Promise((r) => setTimeout(r, 500));
   try { upstream.close(); } catch {}
+  try { archServer.close(); } catch {}
   closeLedgerRuntimesUnder(vault);
   await fs.rm(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {});
 }

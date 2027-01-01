@@ -49,13 +49,31 @@ Alongside everything bili does, BC remembers the conversation — inside the pro
   text does not contain) is remembered for that box; after it appears twice it becomes an alias —
   a modest score boost (+0.15, never a gate bypass). `bc ledger concept add …` still teaches
   shared concepts by hand.
+- **Background Archivist (side-AI).** When `ledger.archivist` is configured, a dedicated
+  OpenAI-compatible side model (LM Studio / any `/chat/completions` endpoint) consolidates the new
+  raw user/assistant messages since its cursor into durable **decisions**. It never rewrites
+  files: it must return a strict JSON *patch* (`new_decisions` / `supersede` / `box_rollup`) and a
+  deterministic validator rejects invented `#seq` citations, hallucinated numbers/paths/errors
+  (every figure must appear verbatim in the cited raw message), unknown/inactive supersede
+  targets and stray keys. On rejection it retries once with the exact validator error; a second
+  failure goes to `archivist-errors.jsonl` and the cursor is left untouched. Triggers: after
+  `triggerEvents` (25) new messages once the proxy has been idle for `idleMs` (30 s), or on demand
+  with the **Consolidate now** button / `bc ledger sleep`. After a validated pass: decision events
+  are appended to the ledger (so they rebuild), `STATE.md` is re-rendered deterministically from
+  the active decisions, and LEDGER + STATE.md are auto-committed to a git repo in the vault
+  (`bc: consolidate up to #<seq>`).
+- **Cold-turn project state.** On a turn with short visible history (a fresh chat window or right
+  after heavy compaction), the active decisions are pinned as a compact `<project-state>` block
+  (capped at `recall.stateChars`, default 1,500) next to `<archivist-pages>` so the model starts
+  from the current truth.
 - **Dashboard — Ledger / Memory Diary** (`http://127.0.0.1:<port>/__bili/ledger`, linked from the
   bili panel nav as "Ledger"): boxes in time order grouped by day, each expanding to its raw
-  messages, dropped figures, recall counts; health cards; **Compress now** (next message in that
-  chat carries a compression nudge) and **Auto-compact ON/OFF** (writes `compress.injectNudge` to
-  the bili config and hot-applies it).
+  messages, dropped figures, recall counts; health cards (incl. active decisions); **Compress
+  now** (next message in that chat carries a compression nudge), **Auto-compact ON/OFF** (writes
+  `compress.injectNudge` to the bili config and hot-applies it) and **Consolidate now** (runs one
+  Archivist pass immediately).
 - **CLI**: `bc ledger status | verify | health [session] | diary [session] [--raw] | search <q> |
-  get <seq|id> | recover | reindex | recall <q> | concept list|add|remove`.
+  get <seq|id> | recover | reindex | sleep | recall <q> | concept list|add|remove`.
 
 ### Ledger config (`"ledger"` block in the bili config)
 
@@ -68,18 +86,36 @@ Alongside everything bili does, BC remembers the conversation — inside the pro
       "maxPages": 3, "budgetChars": 5000, "freshChars": 1500, "maxChunkChars": 2000,
       "minQueryChars": 12, "floor": 0.15, "gate": true,
       "scope": "vault",          // "vault" (default, project-wide) | "session"
-      "toolExcerptChars": 800    // 0 disables tool_result excerpts
+      "toolExcerptChars": 800,   // 0 disables tool_result excerpts
+      "coldTurnMessages": 4,     // <= this many visible msgs = cold turn (0 disables)
+      "stateChars": 1500         // <project-state> block cap
     },
-    // optional dense embeddings (Ollama-compatible /api/embed). Falls back to the
-    // offline hashing embedder automatically when the server is unreachable.
-    "embedder": { "type": "hashing", "model": "nomic-embed-text", "baseUrl": "http://127.0.0.1:11434", "timeoutMs": 8000 }
+    // optional dense embeddings: "ollama" (/api/embed, default :11434) or
+    // "openai" (/v1/embeddings, e.g. LM Studio at http://127.0.0.1:1234/v1).
+    // Falls back to the offline hashing embedder automatically when unreachable.
+    "embedder": { "type": "hashing", "model": "nomic-embed-text", "baseUrl": "http://127.0.0.1:11434", "timeoutMs": 8000 },
+    // background Archivist side-AI (off unless enabled + baseUrl + model are set)
+    "archivist": {
+      "enabled": true,
+      "baseUrl": "http://127.0.0.1:1234/v1",
+      "model": "your-local-model",
+      "apiKeyEnv": "",           // optional env var name for the bearer key
+      "triggerEvents": 25, "idleMs": 30000,
+      "maxBatchMessages": 30, "maxBatchChars": 20000,
+      "timeoutMs": 120000, "maxTokens": 2048,
+      "autoGit": true            // git init + commit LEDGER & STATE.md inside the vault
+    }
   }
 }
 ```
 
 Env: `BC_LEDGER=0` disables the ledger; `BC_LEDGER_VAULT` overrides the vault path.
 
-### Known limits (v2)
+For live compression off the main chat AI, set up `compress.externalSummary` in the same config
+(a named provider recipe in `providers` + `targets`, see upstream
+[docs/configuration.md](./docs/configuration.md#external-summary-compression)).
+
+### Known limits (v3)
 
 - Assistant replies are captured when the chat's next request arrives (clients resend the
   conversation); a reply at the very end of a session is captured on that next request.
@@ -87,19 +123,23 @@ Env: `BC_LEDGER=0` disables the ledger; `BC_LEDGER_VAULT` overrides the vault pa
   ledger existed shows "no raw mapping".
 - `index.sqlite` is trusted against the ledger `.head`; if notes are edited/deleted by hand,
   `bc ledger verify` reports it and `bc ledger reindex` rebuilds the index from the notes.
-- Live compression blocks still come from the main chat AI until `compress.externalSummary` is
-  configured (Phase 3 adds the background Archivist side-AI + STATE.md).
+- The Archivist validates what it writes, not what it omits: a quiet pass can miss a decision;
+  `consolidated up to #N` in STATE.md + the ledger remain the source of truth.
+- Auto-git needs `git` on PATH; when it is missing, consolidation still succeeds (the commit
+  result reports `git.ok: false`).
 - Loopback-only, plain files on disk, no encryption.
 
 ### Dev
 
-- `node --import tsx --test tests/ledger-tripwire.test.ts` — 28 unit tests (capture, boxes,
+- `node --import tsx --test tests/ledger-tripwire.test.ts` — 33 unit tests (capture, boxes,
   recall/gate/budget/cache, synonyms, compress-now, health, audit regressions, monthly sharding,
   index rebuild, 20k-event cold start, vault scope, tool_result separation, supersession
-  penalty, cache bound, embedder fallback/dense BLOB).
+  penalty, cache bound, embedder fallback/dense BLOB, Archivist validator/retry/quarantine,
+  STATE.md + auto-git, cold-turn project state, OpenAI-compatible embedder).
 - `node --import tsx scripts/ledger-demo.mts` — scripted walkthrough in a throwaway vault.
 - `npm run build`, then `node --import tsx scripts/ledger-e2e.mts` and
-  `scripts/ledger-ui-e2e.mts` — end-to-end through a real proxy process + mock upstream.
+  `scripts/ledger-ui-e2e.mts` — end-to-end through a real proxy process + mock upstream
+  (the UI e2e also drives the Consolidate-now endpoint with a mock Archivist model).
 
 The upstream documentation follows unchanged below.
 

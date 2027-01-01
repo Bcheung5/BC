@@ -104,8 +104,42 @@ export class OllamaEmbedder {
   }
 }
 
+/** OpenAI-compatible embeddings endpoint (/v1/embeddings) — e.g. LM Studio, vLLM, or a cloud API. */
+export class OpenAIEmbedder {
+  constructor({ baseUrl = 'http://127.0.0.1:1234/v1', model = 'text-embedding-nomic-embed-text-v1.5', timeoutMs = 30000 } = {}) {
+    this.baseUrl = String(baseUrl).replace(/\/+$/, '');
+    this.model = model;
+    this.timeoutMs = timeoutMs;
+  }
+
+  get signature() {
+    return `openai-v1:${this.model}`;
+  }
+
+  async embed(text, extra = []) {
+    const res = await fetch(`${this.baseUrl}/embeddings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: this.model, input: String(text).slice(0, 8000) }),
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+    if (!res.ok) throw new Error(`OpenAI embed failed: HTTP ${res.status}`);
+    const data = await res.json();
+    const vec = data?.data?.[0]?.embedding ?? data?.embeddings?.[0];
+    if (!Array.isArray(vec)) throw new Error('OpenAI embed: response has no embedding');
+    const out = new Map();
+    vec.forEach((v, i) => out.set(i, v));
+    const size = vec.length;
+    for (const f of extra) {
+      if (f && f.key) out.set(size + (fnv1a(`f:${f.key}`) % 1024), f.weight ?? 1);
+    }
+    return normalize(out);
+  }
+}
+
 export function buildEmbedder(config) {
   const e = config.embedder ?? {};
   if (e.type === 'ollama') return new OllamaEmbedder({ ...(config.ollama ?? {}), model: e.model ?? config.ollama?.embedModel });
+  if (e.type === 'openai') return new OpenAIEmbedder({ baseUrl: e.baseUrl, model: e.model, timeoutMs: e.timeoutMs });
   return new HashingEmbedder({ dimensions: e.dimensions, charGrams: e.charGrams, stopwordWeight: e.stopwordWeight, charWeight: e.charWeight });
 }

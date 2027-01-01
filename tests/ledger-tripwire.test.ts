@@ -4,6 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -773,6 +774,285 @@ test("phase2 embedder: Ollama configured but unreachable falls back to HashingEm
     assert.ok(scored2.find((c: any) => c.doc.blockId === "b1"), "dense recall works after restart");
   } finally {
     await dense.cleanup();
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+// ---------------------------------------------------------------- Phase 3: Archivist, STATE.md, auto-git
+
+test("phase3 archivist: validator rejects invented citations, hallucinated figures, unknown supersede targets and stray keys", async () => {
+  const { rt, cleanup } = await seeded();
+  try {
+    const opts = resolveLedgerOptions({ ledger: { vault: rt.vault, archivist: { enabled: true, baseUrl: "http://127.0.0.1:9/v1", model: "fake" } } }, {});
+    const { collectArchivistBatch, parseArchivistPatch, validateArchivistPatch } = await import("../src/ledger/archivist.js");
+    const batch = await collectArchivistBatch(rt, opts);
+    assert.ok(batch && batch.seqSet.has(1) && batch.seqSet.has(2), "batch covers raw messages #1..#2 (box #3 is not a message)");
+    assert.equal(batch.toSeq, 2);
+    // fenced JSON is tolerated
+    const parsed = parseArchivistPatch('```json\n{"new_decisions":[],"supersede":[],"box_rollup":null}\n```');
+    assert.deepEqual(parsed, { new_decisions: [], supersede: [], box_rollup: null });
+    assert.throws(() => parseArchivistPatch("not json at all"), /not valid JSON/);
+    // invented citation (#999 is not in the batch)
+    const badCite = validateArchivistPatch({ new_decisions: [{ topic: "sizing", statement: "Max position 2% of equity.", source_seqs: [999] }], supersede: [], box_rollup: null }, { batch, decisions: rt.decisions });
+    assert.equal(badCite.ok, false);
+    assert.ok(badCite.errors.some((e) => e.includes("#999")), badCite.errors.join("; "));
+    // hallucinated figure (2.5% does not appear in #1/#2)
+    const badFig = validateArchivistPatch({ new_decisions: [{ topic: "sizing", statement: "Max position is 2.5% of equity.", source_seqs: [1, 2] }], supersede: [], box_rollup: null }, { batch, decisions: rt.decisions });
+    assert.equal(badFig.ok, false);
+    assert.ok(badFig.errors.some((e) => e.includes("2.5%")), badFig.errors.join("; "));
+    // valid figures pass; rollup validated too
+    const good = validateArchivistPatch({
+      new_decisions: [{ topic: "sizing", statement: "Max position is 2% of equity; the thin-book fill had 3.1% slippage.", source_seqs: [2] }],
+      supersede: [],
+      box_rollup: { title: "Thin-book ETH fill", summary: "Filled an ETH perp into a thin book at 14:30 with 3.1% slippage.", source_seqs: [1, 2] },
+    }, { batch, decisions: rt.decisions });
+    assert.equal(good.ok, true, good.errors.join("; "));
+    assert.equal(good.clean.new_decisions.length, 1);
+    assert.ok(good.clean.box_rollup);
+    // supersede must name a real active decision
+    const badSup = validateArchivistPatch({ new_decisions: [], supersede: [{ old_id: "dec_99999", new_statement: "x", source_seqs: [1] }], box_rollup: null }, { batch, decisions: rt.decisions });
+    assert.equal(badSup.ok, false);
+    assert.ok(badSup.errors.some((e) => e.includes("dec_99999")));
+    // unknown top-level keys are rejected (strict patch contract)
+    const badKey = validateArchivistPatch({ new_decisions: [], supersede: [], box_rollup: null, notes: "hi" }, { batch, decisions: rt.decisions });
+    assert.equal(badKey.ok, false);
+    assert.ok(badKey.errors.some((e) => e.includes("notes")));
+    // empty source_seqs rejected (no ungrounded decisions)
+    const noSrc = validateArchivistPatch({ new_decisions: [{ topic: "t", statement: "something", source_seqs: [] }], supersede: [], box_rollup: null }, { batch, decisions: rt.decisions });
+    assert.equal(noSrc.ok, false);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("phase3 archivist: a valid pass appends decision events, renders STATE.md, commits to git, and superseded decisions are penalized in recall", async () => {
+  const { rt, cleanup } = await seeded();
+  try {
+    rt.opts = resolveLedgerOptions({ ledger: { vault: rt.vault, archivist: { enabled: true, baseUrl: "http://127.0.0.1:9/v1", model: "fake-arch" } } }, {});
+    const { runArchivist } = await import("../src/ledger/archivist.js");
+    let calls = 0;
+    const model1 = async ({ messages }) => {
+      calls++;
+      const user = messages.find((m: any) => m.role === "user").content;
+      assert.ok(user.includes("ACTIVE DECISIONS"));
+      assert.ok(user.includes("#1 [user]") && user.includes("#2 [assistant]"), "batch messages numbered");
+      return JSON.stringify({
+        new_decisions: [{ topic: "sizing", statement: "Max position is 2% of equity; thin-book fill had 3.1% slippage.", source_seqs: [2] }],
+        supersede: [],
+        box_rollup: { title: "Thin-book ETH fill", summary: "Filled an ETH perp into a thin book at 14:30 with 3.1% slippage; max position 2% of equity.", source_seqs: [1, 2] },
+      });
+    };
+    const r1 = await runArchivist(rt, { reason: "test", callModel: model1 });
+    assert.equal(r1.ok, true, JSON.stringify(r1));
+    assert.equal(r1.newDecisions, 1);
+    assert.equal(r1.attempts, 1);
+    assert.equal(calls, 1);
+    assert.ok(r1.rollup.startsWith("rollup-1-2"), r1.rollup);
+    const dec1: any = rt.decisions.get("dec_00001");
+    assert.ok(dec1, "decision stored");
+    assert.equal(dec1.status, "active");
+    assert.equal(dec1.topic, "sizing");
+    assert.deepEqual(dec1.sourceSeqs, [2]);
+    assert.equal(rt.store.getMeta("archivist_cursor_seq"), "2");
+    assert.ok(rt.boxes.has(r1.rollup), "rollup box recorded and recallable");
+    // STATE.md rendered deterministically from active decisions
+    const state = await fs.readFile(path.join(rt.vault, "STATE.md"), "utf8");
+    assert.ok(state.includes("# BC project state"));
+    assert.ok(state.includes("## sizing"));
+    assert.ok(state.includes("Max position is 2% of equity"));
+    assert.ok(state.includes("`dec_00001`"));
+    // decision events are in the hash-chained ledger (rebuildable)
+    assert.equal((await rt.ledger.verify()).ok, true);
+    assert.ok(rt.events.some((e: any) => e.kind === "decision" && e.meta?.decisionId === "dec_00001"));
+    // auto-git commit inside the vault
+    const git = (args: string[]) => new Promise<string>((resolve, reject) => execFile("git", ["-C", rt.vault, ...args], (e, out) => (e ? reject(e) : resolve(String(out)))));
+    const log1 = await git(["log", "--oneline", "-1"]);
+    assert.ok(log1.includes("bc: consolidate up to #2"), log1);
+    const st = await git(["status", "--porcelain"]);
+    assert.equal(st.trim(), "", "worktree clean after auto-commit (index.sqlite ignored)");
+    // Second pass: a new message supersedes the sizing decision
+    await rt.capture("s1", [U("r1", M1), A("r2", M2), U("r3", "Change: max position is now 1% of equity per trade.")]);
+    const newSeq = rt.events.find((e: any) => e.text.startsWith("Change:")).seq;
+    const model2 = async ({ messages }) => {
+      const user = messages.find((m: any) => m.role === "user").content;
+      assert.ok(user.includes("dec_00001 | sizing"), "active decision list given to the side model");
+      return JSON.stringify({ new_decisions: [], supersede: [{ old_id: "dec_00001", new_statement: "Max position is 1% of equity per trade.", source_seqs: [newSeq] }], box_rollup: null });
+    };
+    const r2 = await runArchivist(rt, { reason: "test", callModel: model2 });
+    assert.equal(r2.ok, true, JSON.stringify(r2));
+    assert.equal(r2.superseded, 1);
+    assert.equal(rt.decisions.get("dec_00001").status, "superseded");
+    assert.equal(rt.decisions.get("dec_00001").supersededBy, "dec_00002");
+    const dec2: any = rt.decisions.get("dec_00002");
+    assert.equal(dec2.status, "active");
+    assert.equal(dec2.topic, "sizing");
+    assert.deepEqual(dec2.sourceSeqs, [newSeq]);
+    const state2 = await fs.readFile(path.join(rt.vault, "STATE.md"), "utf8");
+    assert.ok(state2.includes("## Superseded") && state2.includes("dec_00002"));
+    const log2 = await git(["log", "--oneline", "-1"]);
+    assert.ok(log2.includes(`bc: consolidate up to #${newSeq}`), log2);
+    // Year-2 recall penalizes the superseded decision's box (0.25x) unless the query asks about history
+    assert.equal(rt._supersessionFactor(rt.boxes.get("b1"), M3), 0.25);
+    assert.equal(rt._supersessionFactor(rt.boxes.get("b1"), "why did we previously use the thin book eth perp entry?"), 1);
+    const scored = rt._scoreDocs(M3, "s1").find((c: any) => c.doc.blockId === "b1");
+    if (scored) assert.equal(scored.parts.superseded, 1);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("phase3 archivist: invalid output is retried once with the exact validator error; a second failure quarantines the batch without advancing the cursor", async () => {
+  const { rt, cleanup } = await seeded();
+  try {
+    const opts = resolveLedgerOptions({ ledger: { vault: rt.vault, archivist: { enabled: true, baseUrl: "http://127.0.0.1:9/v1", model: "fake", autoGit: false } } }, {});
+    const { runArchivist } = await import("../src/ledger/archivist.js");
+    const calls: string[] = [];
+    const retryModel = async ({ messages }: any) => {
+      calls.push(messages.map((m: any) => m.content).join("\n"));
+      if (calls.length === 1) return JSON.stringify({ new_decisions: [{ topic: "t", statement: "x", source_seqs: [999] }], supersede: [], box_rollup: null });
+      assert.ok(messages.some((m: any) => m.role === "user" && m.content.includes("#999")), "retry carries the validator error");
+      assert.ok(messages.some((m: any) => m.role === "assistant"), "retry carries the rejected reply");
+      return JSON.stringify({ new_decisions: [], supersede: [], box_rollup: null });
+    };
+    // runArchivist reads rt.opts; use a runtime opened with these options
+    closeLedgerRuntimesUnder(rt.vault);
+    const rt2 = await LedgerRuntime.open(opts);
+    const ok = await runArchivist(rt2, { reason: "test", callModel: retryModel });
+    assert.equal(ok.ok, true, JSON.stringify(ok));
+    assert.equal(ok.attempts, 2);
+    assert.equal(calls.length, 2);
+    assert.equal(rt2.store.getMeta("archivist_cursor_seq"), "2");
+    // always-bad model: 2 attempts, error line, cursor untouched, no STATE.md, no decisions
+    const bad = await tmpRt({ archivist: { enabled: true, baseUrl: "http://127.0.0.1:9/v1", model: "fake", autoGit: false } });
+    try {
+      await bad.rt.capture("s1", [U("r1", M1), A("r2", M2)]);
+      let n = 0;
+      const alwaysBad = async () => {
+        n++;
+        return JSON.stringify({ new_decisions: [{ topic: "t", statement: "Max position is 9.9% of equity.", source_seqs: [1] }], supersede: [], box_rollup: null });
+      };
+      const res = await runArchivist(bad.rt, { reason: "test", callModel: alwaysBad });
+      assert.equal(res.ok, false);
+      assert.equal(n, 2, "retried exactly once");
+      assert.equal(bad.rt.store.getMeta("archivist_cursor_seq"), null, "cursor untouched");
+      assert.equal(bad.rt.decisions.size, 0, "no decision written");
+      assert.equal(await fs.stat(path.join(bad.dir, "STATE.md")).catch(() => null), null, "STATE.md not created");
+      const lines = (await fs.readFile(path.join(bad.dir, "archivist-errors.jsonl"), "utf8")).trim().split("\n").map((l) => JSON.parse(l));
+      assert.equal(lines.length, 1);
+      assert.ok(lines[0].errors.some((e: string) => e.includes("9.9%")), JSON.stringify(lines[0]));
+      // a model-call failure (endpoint down) is logged too and never advances the cursor
+      const down = await tmpRt({ archivist: { enabled: true, baseUrl: "http://127.0.0.1:9/v1", model: "fake", timeoutMs: 1000, autoGit: false } });
+      try {
+        await down.rt.capture("s1", [U("r1", M1), A("r2", M2)]);
+        const res2 = await runArchivist(down.rt, { reason: "test" });
+        assert.equal(res2.ok, false);
+        assert.ok(res2.errors.some((e: string) => e.includes("model call failed")), JSON.stringify(res2));
+        assert.equal(down.rt.store.getMeta("archivist_cursor_seq"), null);
+      } finally {
+        await down.cleanup();
+      }
+    } finally {
+      await bad.cleanup();
+    }
+  } finally {
+    await cleanup();
+  }
+});
+
+test("phase3 cold-turn project state: active decisions are pinned on short-history turns, omitted on long ones, capped at stateChars", async () => {
+  const { rt, cleanup } = await seeded();
+  try {
+    await rt.ledger.append("decision", "Max position is 1% of equity.", { meta: { session: "s1", op: "new", decisionId: "dec_00001", topic: "sizing", statement: "Max position is 1% of equity.", sourceSeqs: [1], status: "active", updatedAt: 1700000000000 } });
+    await rt.ledger.append("decision", "Use node:sqlite WAL for index.sqlite.", { meta: { session: "s1", op: "new", decisionId: "dec_00002", topic: "storage", statement: "Use node:sqlite WAL for index.sqlite.", sourceSeqs: [2], status: "active", updatedAt: 1700000000001 } });
+    await rt.health("s1"); // sync the decision events
+    // cold turn: fresh chat window with just the question -> project-state pinned
+    const cold = await rt.applyPages([U("c1", "hello, what is the current plan for the project?")], { sessionId: "s1" });
+    const coldText = String(cold[0].text);
+    assert.ok(coldText.includes('<project-state source="ledger">'), "project-state block present on a cold turn");
+    assert.ok(coldText.includes("</project-state>"));
+    assert.ok(coldText.includes("[dec_00001] sizing: Max position is 1% of equity."));
+    assert.ok(coldText.includes("[dec_00002] storage: Use node:sqlite WAL for index.sqlite."));
+    assert.ok(coldText.indexOf("[dec_00001]") < coldText.indexOf("[dec_00002]"), "ordered by topic");
+    assert.ok(coldText.indexOf("<project-state") < coldText.indexOf("<archivist-pages") || !coldText.includes("<archivist-pages"), "project-state comes before any pages");
+    // folded/compacted view (carrier + question) is also cold
+    const folded = await rt.applyPages([CARRIER, U("c2", "what about the storage layer?")], { sessionId: "s1" });
+    assert.ok(String(folded[1].text).includes("<project-state"), "present after heavy compaction (carrier view)");
+    // long visible history -> no project-state
+    const longView = [U("l1", "one"), A("l2", "two"), U("l3", "three"), A("l4", "four"), U("l5", "five"), U("l6", "what is next?")];
+    const longOut = await rt.applyPages(longView, { sessionId: "s1" });
+    assert.ok(!String(longOut[longOut.length - 1].text).includes("<project-state"), "omitted on a long visible history");
+    // state block is cached with the message (byte-stable across turns)
+    const coldAgain = await rt.applyPages([U("c1", "hello, what is the current plan for the project?")], { sessionId: "s1" });
+    assert.equal(coldAgain[0].text, cold[0].text, "cached state block is byte-stable");
+    // stateChars cap
+    const capped = await tmpRt({ recall: { stateChars: 260, coldTurnMessages: 4 } });
+    try {
+      for (let i = 0; i < 8; i++) {
+        await capped.rt.ledger.append("decision", `Decision ${i} about a topic.`, { meta: { session: "s1", op: "new", decisionId: `dec_${String(i + 1).padStart(5, "0")}`, topic: `topic-${i}`, statement: `Decision number ${i} about a long topic with plenty of words to overflow.`, sourceSeqs: [1], status: "active", updatedAt: 1700000000000 + i } });
+      }
+      await capped.rt.health("s1");
+      const out = await capped.rt.applyPages([U("z1", "what do we know about everything in the project state?")], { sessionId: "s1" });
+      const text = String(out[0].text);
+      assert.ok(text.includes("<project-state"));
+      const body = text.slice(text.indexOf("<project-state"), text.indexOf("</project-state>"));
+      assert.ok(body.length <= 260 + 160, "project-state stays within the cap (" + body.length + ")");
+      assert.ok(text.includes("more active decision"), "omitted count noted");
+    } finally {
+      await capped.cleanup();
+    }
+  } finally {
+    await cleanup();
+  }
+});
+
+test("phase3 embedder: OpenAI-compatible /v1/embeddings (LM Studio style) is used when configured", async () => {
+  const http = await import("node:http");
+  const fakeEmbed = (text: string) => {
+    const v = new Array(16).fill(0);
+    for (const t of String(text).toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 3)) {
+      let h = 0;
+      for (let i = 0; i < t.length; i++) h = (h * 33 + t.charCodeAt(i)) >>> 0;
+      v[h % 16] += 1;
+    }
+    const norm = Math.sqrt(v.reduce((a, b) => a + b * b, 0)) || 1;
+    return v.map((x) => x / norm);
+  };
+  const server = http.createServer((req, res) => {
+    let b = "";
+    req.on("data", (c) => (b += c));
+    req.on("end", () => {
+      try {
+        const input = JSON.parse(b).input;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [{ embedding: fakeEmbed(input) }] }));
+      } catch {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end("{}");
+      }
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as any).port;
+  const t = await tmpRt({ embedder: { type: "openai", baseUrl: `http://127.0.0.1:${port}/v1`, model: "fake-embed" } });
+  try {
+    assert.equal(t.rt.embedMode, "dense", "OpenAI-compatible embedder is live");
+    const s: any = { id: "s1", state: { blocks: [] } };
+    await t.rt.capture("s1", [U("r1", M1), A("r2", M2)]);
+    s.state.blocks.push({ ...BOX });
+    await t.rt.syncBoxes(s);
+    assert.ok(t.rt.store.savedBoxEmbedding("b1"), "box embedding stored via /v1/embeddings");
+    const scored = await t.rt.scoreDocs(M3, "s1");
+    const top = scored.find((c: any) => c.doc.blockId === "b1");
+    assert.ok(top && top.parts.vector > 0, "dense cosine used: " + JSON.stringify(top?.parts));
+    // unreachable OpenAI embedder falls back to hashing
+    const fb = await tmpRt({ embedder: { type: "openai", baseUrl: "http://127.0.0.1:1/v1", model: "nope", timeoutMs: 300 } });
+    try {
+      assert.equal(fb.rt.embedMode, "sparse", "fallback to hashing when /v1/embeddings is unreachable");
+    } finally {
+      await fb.cleanup();
+    }
+  } finally {
+    await t.cleanup();
     await new Promise<void>((r) => server.close(() => r()));
   }
 });

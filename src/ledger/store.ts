@@ -518,6 +518,15 @@ export class LedgerStore {
 
   clearDecisions() { this._run("DELETE FROM decisions"); }
 
+  /** Count raw user/assistant messages newer than `afterSeq` (Archivist pending batch size). */
+  countArchivistPending(afterSeq) {
+    const r = this._get(
+      "SELECT COUNT(*) AS c FROM events WHERE seq > ? AND (kind = 'user_message' OR kind = 'assistant_message')",
+      Number(afterSeq) || 0,
+    );
+    return Number(r?.c ?? 0);
+  }
+
   // ----------------------------------------------------------- augment cache
 
   sessionAugment(session) {

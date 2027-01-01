@@ -6,6 +6,7 @@
 import { loadConfigFile } from "../config.js";
 import { resolveLedgerOptions } from "./config.js";
 import { LedgerRuntime } from "./runtime.js";
+import { noteArchivistActivity } from "./archivist.js";
 
 let runtimePromise = null;
 let lastFailureAt = 0;
@@ -50,7 +51,10 @@ export function resetLedgerRuntimeForTest() {
 export async function ledgerCapture(sessionId, msgs, log = () => {}) {
   try {
     const rt = await getLedgerRuntime();
-    if (rt) await rt.capture(sessionId, msgs, log);
+    if (rt) {
+      await rt.capture(sessionId, msgs, log);
+      noteArchivistActivity(rt, log);
+    }
   } catch (err) {
     log("warn", `[ledger] capture failed: ${err?.message ?? err}`);
   }
@@ -68,7 +72,10 @@ export async function ledgerRegisterAlias(sessionId, msgs, log = () => {}) {
 export async function ledgerSyncBoxes(session, log = () => {}) {
   try {
     const rt = await getLedgerRuntime();
-    if (rt) await rt.syncBoxes(session, log);
+    if (rt) {
+      await rt.syncBoxes(session, log);
+      noteArchivistActivity(rt, log);
+    }
   } catch (err) {
     log("warn", `[ledger] box sync failed: ${err?.message ?? err}`);
   }
@@ -79,7 +86,9 @@ export async function ledgerApplyPages(core, { sessionId, enabled = true, log = 
   try {
     const rt = await getLedgerRuntime();
     if (!rt || !enabled) return core;
-    return await rt.applyPages(core, { sessionId, enabled, log });
+    const out = await rt.applyPages(core, { sessionId, enabled, log });
+    noteArchivistActivity(rt, log);
+    return out;
   } catch (err) {
     log("warn", `[ledger] recall failed: ${err?.message ?? err}`);
     return core;

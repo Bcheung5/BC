@@ -13,6 +13,7 @@ const USAGE = `bc ledger — inspect the ledger-tripwire memory
   bc ledger get <seq|id>            print one raw event
   bc ledger recover                 re-attach the head pointer to a valid note chain (after a partial restore)
   bc ledger reindex                 drop the derived index.sqlite and rebuild it from LEDGER/
+  bc ledger sleep                   run one Archivist consolidation pass now (side-AI; needs ledger.archivist config)
   bc ledger recall <query>          simulate the tripwire for a question (scores + gate; never writes)
   bc ledger concept list | add <name> [aliases...] | remove <name>
 `;
@@ -180,6 +181,21 @@ export async function runLedgerCommand(args: string[]): Promise<number> {
       const r = await rt.reindex();
       line(`[ok] index.sqlite rebuilt from LEDGER/: ${r.events} event(s), ${r.boxes} box(es), ${r.decisions} decision(s)`);
       return 0;
+    }
+    if (sub === "sleep" || sub === "consolidate") {
+      const { runArchivist } = await import("./archivist.js");
+      const res = await runArchivist(rt, { reason: "cli", log: (_lvl, msg) => console.error(msg) });
+      if (res.ok) {
+        if (res.skipped) {
+          line(`[ok] nothing to consolidate (${res.skipped}; cursor #${res.cursor ?? 0})`);
+        } else {
+          const git = res.git?.committed ? ` · git ${res.git.commit}` : res.git?.error ? ` · git failed: ${res.git.error}` : "";
+          line(`[ok] consolidated #${res.fromSeq + 1}–#${res.toSeq}: ${res.newDecisions} new decision(s), ${res.superseded} superseded${res.rollup ? `, rollup ${res.rollup}` : ""} · STATE.md ${res.stateChars} chars${git}`);
+        }
+        return 0;
+      }
+      console.error(`[archivist] ${res.error ?? res.skipped ?? "failed"}${res.errors?.length ? ":\n  " + res.errors.join("\n  ") : ""}`);
+      return 1;
     }
     if (sub === "concept") {
       const action = rest[0];

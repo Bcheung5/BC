@@ -24,7 +24,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { Ledger, checkEventIntegrity } from "./ledger.js";
 import { ConceptRegistry } from "./concepts.js";
-import { HashingEmbedder, OllamaEmbedder } from "./embedder.js";
+import { HashingEmbedder, OllamaEmbedder, OpenAIEmbedder } from "./embedder.js";
 import { cosine, decayFactor } from "./index.js";
 import { HeuristicVerifier } from "./verifier.js";
 import { LedgerStore } from "./store.js";
@@ -59,6 +59,11 @@ export function stripAcpTagPrefix(text: unknown): string {
 /** Neutralize the pages delimiter inside recalled text so untrusted content can never close the reference fence early. */
 export function sanitizePageText(text: unknown): string {
   return String(text ?? "").replace(/<\/?archivist-pages\b/gi, (m) => m.replace("<", "&lt;"));
+}
+
+/** One-line, fence-safe text for the <project-state> block. */
+function sanitizeStateText(text: unknown): string {
+  return String(text ?? "").replace(/<\/?project-state\b/gi, (m) => m.replace("<", "&lt;")).replace(/\s+/g, " ").trim();
 }
 
 /** Messages that carry a wire-format sidecar: coreToX re-emits the raw block and ignores m.text (so pages appended to m.text would vanish). */
@@ -272,14 +277,16 @@ export class LedgerRuntime {
     const e = this.opts.embedder ?? { type: "hashing" };
     this.embedMode = "sparse";
     this.denseEmbedder = null;
-    if (e.type !== "ollama") return;
-    const ollama = new OllamaEmbedder({ baseUrl: e.baseUrl, model: e.model, timeoutMs: e.timeoutMs });
+    if (e.type !== "ollama" && e.type !== "openai") return;
+    const emb = e.type === "openai"
+      ? new OpenAIEmbedder({ baseUrl: e.baseUrl || "http://127.0.0.1:1234/v1", model: e.model || "text-embedding-nomic-embed-text-v1.5", timeoutMs: e.timeoutMs })
+      : new OllamaEmbedder({ baseUrl: e.baseUrl, model: e.model, timeoutMs: e.timeoutMs });
     try {
-      await ollama.embed("bc embedder probe");
-      this.denseEmbedder = ollama;
+      await emb.embed("bc embedder probe");
+      this.denseEmbedder = emb;
       this.embedMode = "dense";
     } catch {
-      // Ollama isn't running (or the model is missing): automatic fallback to the offline HashingEmbedder.
+      // The embedding server isn't running (or the model is missing): automatic fallback to the offline HashingEmbedder.
       this._denseFailedAt = Date.now();
       this.embedMode = "sparse";
     }
@@ -1144,6 +1151,54 @@ export class LedgerRuntime {
   }
 
   /**
+   * Cold/post-compaction continuity: a compact <project-state> block with the
+   * active decisions, pinned on turns whose visible history is short (a fresh
+   * chat window, or right after heavy compaction). Capped at recall.stateChars.
+   */
+  _buildStateBlock(list) {
+    const rc = this.opts.recall;
+    const limit = Number.isFinite(rc.coldTurnMessages) ? rc.coldTurnMessages : 4;
+    const max = Number.isFinite(rc.stateChars) ? rc.stateChars : 1500;
+    if (limit <= 0 || max <= 0) return { block: "", chars: 0 };
+    let visible = 0;
+    for (const m of Array.isArray(list) ? list : []) {
+      const c = messageContent(m);
+      if (c && (c.kind === "user_message" || c.kind === "assistant_message")) visible++;
+      if (visible > limit) return { block: "", chars: 0 };
+    }
+    if (visible === 0 || visible > limit) return { block: "", chars: 0 };
+    const active = [...this.decisions.values()]
+      .filter((d) => d.status === "active")
+      .sort((a, b) => {
+        if (a.topic !== b.topic) return a.topic < b.topic ? -1 : 1;
+        if ((b.updatedAt ?? 0) !== (a.updatedAt ?? 0)) return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+      });
+    if (!active.length) return { block: "", chars: 0 };
+    const header = '\n\n<project-state source="ledger">\nCurrent project state (active decisions; reference only — newer information wins):\n';
+    const footer = "\n</project-state>";
+    let body = "";
+    let shown = 0;
+    for (const d of active) {
+      const line = `[${d.id}] ${d.topic}: ${sanitizeStateText(d.statement)}`;
+      const room = max - body.length - (shown ? 1 : 0);
+      if (line.length > room) {
+        if (shown === 0) { body = truncate(line, Math.max(40, max)); shown = 1; }
+        break;
+      }
+      body += (shown ? "\n" : "") + line;
+      shown++;
+    }
+    const omitted = active.length - shown;
+    if (omitted > 0) {
+      const note = `(+${omitted} more active decision${omitted === 1 ? "" : "s"}; see STATE.md)`;
+      if (body.length + 1 + note.length <= max) body += "\n" + note;
+    }
+    if (!body) return { block: "", chars: 0 };
+    return { block: `${header}${body}${footer}`, chars: body.length };
+  }
+
+  /**
    * Return `coreMsgs` with ledger pages appended where they belong.
    *  - the newest user-authored message: recall runs once, the result is cached
    *    in SQLite (augment_cache, bounded, shared across processes);
@@ -1195,6 +1250,12 @@ export class LedgerRuntime {
           block = res.block;
           pages = res.pages;
         }
+        // Cold/short-history turn: pin the current truth (active decisions) next to the pages.
+        const state = this._buildStateBlock(list);
+        if (state.block) {
+          block = state.block + block;
+          pages = [{ type: "state", chars: state.chars }, ...pages];
+        }
         // A miss is NOT cached: the wire bytes are identical without a block and the cache
         // must not grow with every message ever seen (M4).
         if (block) {
@@ -1218,7 +1279,7 @@ export class LedgerRuntime {
       }
       if (freshPages.length) {
         try {
-          const label = freshPages.map((p) => (p.type === "box" ? `box ${p.blockId}` : p.type === "tool" ? `tool #${p.seq}` : `fresh #${p.seq}`)).join(", ");
+          const label = freshPages.map((p) => (p.type === "box" ? `box ${p.blockId}` : p.type === "tool" ? `tool #${p.seq}` : p.type === "state" ? "project-state" : `fresh #${p.seq}`)).join(", ");
           // _append indexes the recall event, which bumps each box's recalled count (memory + SQLite).
           await this._append("recall", `Recall for: ${truncate(queryUsed.trim(), 300)}\nAttached ${freshPages.length} page(s): ${label}`, {
             session: sid,

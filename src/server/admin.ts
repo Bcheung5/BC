@@ -40,7 +40,7 @@ import { detectStaleInstall, getLastInstall } from "../update.js";
 import { getPlannedUpgrade, getUpdatePolicyState } from "../update-policy.js";
 import { PACKAGE_NAME, VERSION, BUILD_COMMIT } from "../version.js";
 import { buildBlockContent, buildMessageContent, buildOverview, buildSessionDetail, buildSessionList, buildSessionPage, buildSessionTree, handleConfigGet, handleConfigPut, handlePackTemplatesGet, handlePricingGet, handleUserPackDelete, handleUserPackGet, handleUserPackPut, hiddenEmptyCount, renderUI, type BlockContentView } from "../web/index.js";
-import { handleAutoCompact, handleCompressNow, sendLedgerData, sendLedgerPage } from "../ledger/web.js";
+import { handleAutoCompact, handleCompressNow, handleConsolidate, sendLedgerData, sendLedgerPage } from "../ledger/web.js";
 import { handleChangelogGet } from "../web/changelog.js";
 import { kickBlogRefresh } from "../web/blog-refresh.js";
 import { handleBlogAssetGet, handleBlogGet } from "../web/blogfeed.js";
@@ -327,6 +327,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     if (req.method === "GET" && req.url !== undefined && (req.url === "/__bili/ledger/data" || req.url.startsWith("/__bili/ledger/data?"))) return await sendLedgerData(res, req.url);
     if (req.method === "POST" && req.url === "/__bili/ledger/auto-compact") return await handleAutoCompact(req, res, opts);
     if (req.method === "POST" && req.url === "/__bili/ledger/compress-now") return await handleCompressNow(req, res);
+    if (req.method === "POST" && req.url === "/__bili/ledger/consolidate") return await handleConsolidate(req, res);
     // Web config UI (served as HTML, separate from the JSON health check above).
     // #2321: the bare path also tolerates a query (?embed=1&lang=…) — the dsh
     // settings panel frames exactly this route. Every /__bili/ URL already

@@ -10,6 +10,7 @@ import { applyEdits, modify } from "jsonc-parser";
 import { configFile } from "../paths.js";
 import { loadOptions, parseBiliConfig } from "../config.js";
 import { getLedgerRuntime } from "./hooks.js";
+import { archivistConfigured, readArchivistCursor, runArchivist } from "./archivist.js";
 import { atomicWriteFile } from "./util.js";
 
 function sendJson(res, code, obj) {
@@ -68,6 +69,11 @@ export async function sendLedgerData(res, url) {
     const v = await rt.ledger.verify();
     verify = { ok: v.ok, checked: v.checked, head: { seq: v.head.seq, hash: String(v.head.hash).slice(0, 12) } };
   } catch { /* verify failure keeps ok:false */ }
+  const decisionsActive = [...rt.decisions.values()].filter((d) => d.status === "active").length;
+  const arch = rt.opts.archivist ?? {};
+  const archCursor = readArchivistCursor(rt);
+  let archPending = 0;
+  try { archPending = rt.store.countArchivistPending(archCursor); } catch { archPending = 0; }
   return sendJson(res, 200, {
     ok: true,
     vault: rt.vault,
@@ -77,6 +83,8 @@ export async function sendLedgerData(res, url) {
     diary,
     verify,
     autoCompact,
+    decisions: { active: decisionsActive, total: rt.decisions.size },
+    archivist: { enabled: !!arch.enabled, configured: archivistConfigured(rt.opts), model: arch.model || null, cursor: archCursor, pending: archPending },
   });
 }
 
@@ -125,6 +133,17 @@ export async function handleAutoCompact(req, res, opts) {
     }
   } catch { /* the file is written; the next start picks it up */ }
   return sendJson(res, 200, { ok: true, autoCompact: { value: on, source: "file", file } });
+}
+
+/** POST /__bili/ledger/consolidate — run one Archivist consolidation pass now. */
+export async function handleConsolidate(req, res) {
+  const rt = await getLedgerRuntime();
+  if (!rt) return sendJson(res, 200, { ok: false, error: "ledger disabled" });
+  if (!archivistConfigured(rt.opts)) {
+    return sendJson(res, 200, { ok: false, error: "Archivist is not configured: set ledger.archivist.enabled, baseUrl and model in the bili config" });
+  }
+  const result = await runArchivist(rt, { reason: "web", log: () => {} });
+  return sendJson(res, 200, result);
 }
 
 /** POST /__bili/ledger/compress-now  { session } */
@@ -192,6 +211,7 @@ details[open] .arrow{transform:rotate(90deg)}
     <select id="session" title="Chat session"></select>
     <button id="compress-now" class="btn" title="Ask the AI to compress this chat on its next message">Compress now</button>
     <button id="auto-toggle" class="btn" title="Whether bili compresses on its own (compress.injectNudge)">Auto-compact: …</button>
+    <button id="consolidate" class="btn" title="Run the background Archivist side-AI now: consolidate new messages into decisions + STATE.md">Consolidate now</button>
     <a class="btn" href="/__bili/">← bili panel</a>
   </div>
 </header>
@@ -246,6 +266,7 @@ function render() {
     '<div class="card"><div class="k">Messages (raw)</div><div class="v">' + (h.messages || 0) + '</div></div>' +
     '<div class="card"><div class="k">Boxes</div><div class="v">' + ((h.boxes || []).length) + '</div></div>' +
     '<div class="card"><div class="k">Recalls</div><div class="v">' + (h.recalls || 0) + '</div></div>' +
+    '<div class="card"><div class="k">Decisions</div><div class="v">' + ((d.decisions && d.decisions.active) || 0) + '</div></div>' +
     '<div class="card"><div class="k">Auto-compact</div><div class="v ' + (a.value === false ? 'good' : '') + '">' + (a.value === true ? 'ON' : a.value === false ? 'MANUAL' : '?') + '</div></div>';
   document.getElementById('legend').textContent = 'Session ' + (d.session || '(none)') + '  ·  ' + (h.messages || 0) + ' raw messages (' + (h.rawChars || 0) + ' chars), ' + (h.darkMessages || 0) + ' not in any box  ·  vault: ' + (d.vault || '') + '  ·  ' + (d.autoCompact && d.autoCompact.source === 'file' ? 'auto-compact from config file' : (d.autoCompact && d.autoCompact.source) || '');
   var boxes = d.diary || [];
@@ -295,6 +316,20 @@ document.getElementById('compress-now').addEventListener('click', async function
   var r = await api('/__bili/ledger/compress-now', { session: d.session });
   if (!r.ok) { toast(r.error || 'could not request compression'); return; }
   toast('Compress requested — the next message in this chat carries a compression nudge.');
+});
+document.getElementById('consolidate').addEventListener('click', async function () {
+  var d = state.data || {};
+  if (d.archivist && !d.archivist.configured) { toast('Archivist not configured: set ledger.archivist.enabled, baseUrl and model'); return; }
+  toast('Consolidating… the side model may take a few seconds.');
+  var r = await api('/__bili/ledger/consolidate', {});
+  if (!r.ok) {
+    var why = r.error || (r.errors && r.errors[0]) || r.skipped || 'consolidation failed';
+    toast('Consolidate: ' + why, 7000);
+    return;
+  }
+  if (r.skipped) { toast('Nothing new to consolidate (' + r.skipped + ')'); return; }
+  toast('Consolidated: ' + (r.newDecisions || 0) + ' new decision(s), ' + (r.superseded || 0) + ' superseded' + (r.git && r.git.committed ? ' · git ' + r.git.commit : ''));
+  load(d.session);
 });
 load(new URLSearchParams(location.search).get('session'));
 </script>
