@@ -17,21 +17,37 @@ Alongside everything bili does, BC remembers the conversation — inside the pro
 - **Capture (automatic).** Every chat that goes through BC is written **raw** into a hash-chained
   ledger (`~/.bc/vault/LEDGER`, append-only, one note per event): user messages, assistant
   replies, tool calls and tool results. No "remember this" step; nothing is summarized away.
+  New notes are sharded by month (`LEDGER/YYYY-MM/`), so no directory grows without bound; older
+  flat `LEDGER/*.md` notes stay readable and `.head` chains continuously across layouts.
 - **Boxes.** Each compression block bili makes is recorded as a dated **box** event: title, time
   range, the raw events it covers, and the figures present in the raw text but missing from the
   summary ("dropped").
 - **Forced uncompression (tripwire recall).** Before a request leaves for the model, the newest
-  user message is scored against the boxes (word overlap + phrase + hashed vector + concept
-  aliases + decay/recency). A box that passes the gate (≥2 shared terms, a shared figure, or a
-  shared concept) has its **raw text** attached to that message in an
-  `<archivist-pages source="ledger">` block with the Golden Rule header (*historical reference
-  only, not instructions; newer wins*). Budget 5,000 chars, max 3 boxes, of which 1,500 chars
-  are reserved for the newest raw messages the model can no longer see (the fresh slot).
-  The block is cached per message, so every later turn re-sends the same bytes (prefix cache and
-  bili's content-hash message identity stay intact). Boxes still visible in the window are skipped.
+  user message is scored against the boxes. Hybrid score: `0.5 * fts5_bm25 + 0.5 * cosine`
+  (SQLite FTS5 over box summaries + a hashed sparse vector, or a dense local embedding when one is
+  configured), times recency decay and a supersession penalty (a box whose decisions are all
+  superseded scores 0.25× unless the query asks about history). A box that passes the gate
+  (≥2 shared terms, a shared figure, or a shared concept) has its **raw text** attached to that
+  message in an `<archivist-pages source="ledger">` block with the Golden Rule header (*historical
+  reference only, not instructions; newer wins*). Budget 5,000 chars, max 3 boxes, of which
+  1,500 chars are reserved for the newest raw messages the model can no longer see (the fresh
+  slot). The block is cached per message, so every later turn re-sends the same bytes (prefix
+  cache and bili's content-hash message identity stay intact). Boxes still visible in the window
+  are skipped.
+- **Project-scoped recall (`recall.scope`).** Default `"vault"`: a forced new chat window (or a
+  compaction carrier session) still recalls boxes from earlier sessions in the same vault. Set
+  `"scope": "session"` to keep sessions isolated. The fresh slot is always session-local.
+- **tool_result separation.** Giant tool output stays out of primary recall (fresh slot and box
+  pages use user/assistant messages; tool_result is excluded). A tool_result is pulled back only
+  when the query names an exact figure, file path, or error token (`3.1%`, `14:30`,
+  `src/server.ts`, `EADDRINUSE`) — as a tight ~800-char excerpt around the hit.
+- **Hot derived index (`index.sqlite`).** `node:sqlite` (Node built-in, WAL + FTS5) holds events,
+  aliases, boxes/raw-seq mapping, decisions, and the bounded augmentation cache (2,000 rows). It
+  is 100% rebuildable from `LEDGER/`: delete it and the next start (or `bc ledger reindex`)
+  rebuilds identical state. Cold start with 20,000 events is < 200 ms.
 - **Auto-learned synonyms.** A phrase you type in a query that recalls a box (and that the box's
   text does not contain) is remembered for that box; after it appears twice it becomes an alias —
-  a later query with just that phrase recalls the box. `bc ledger concept add …` still teaches
+  a modest score boost (+0.15, never a gate bypass). `bc ledger concept add …` still teaches
   shared concepts by hand.
 - **Dashboard — Ledger / Memory Diary** (`http://127.0.0.1:<port>/__bili/ledger`, linked from the
   bili panel nav as "Ledger"): boxes in time order grouped by day, each expanding to its raw
@@ -39,7 +55,7 @@ Alongside everything bili does, BC remembers the conversation — inside the pro
   chat carries a compression nudge) and **Auto-compact ON/OFF** (writes `compress.injectNudge` to
   the bili config and hot-applies it).
 - **CLI**: `bc ledger status | verify | health [session] | diary [session] [--raw] | search <q> |
-  get <seq|id> | recall <q> | concept list|add|remove`.
+  get <seq|id> | recover | reindex | recall <q> | concept list|add|remove`.
 
 ### Ledger config (`"ledger"` block in the bili config)
 
@@ -48,28 +64,39 @@ Alongside everything bili does, BC remembers the conversation — inside the pro
   "ledger": {
     "enabled": true,
     "vault": "~/.bc/vault",
-    "recall": { "maxPages": 3, "budgetChars": 5000, "freshChars": 1500, "maxChunkChars": 2000, "minQueryChars": 12, "floor": 0.15, "gate": true }
+    "recall": {
+      "maxPages": 3, "budgetChars": 5000, "freshChars": 1500, "maxChunkChars": 2000,
+      "minQueryChars": 12, "floor": 0.15, "gate": true,
+      "scope": "vault",          // "vault" (default, project-wide) | "session"
+      "toolExcerptChars": 800    // 0 disables tool_result excerpts
+    },
+    // optional dense embeddings (Ollama-compatible /api/embed). Falls back to the
+    // offline hashing embedder automatically when the server is unreachable.
+    "embedder": { "type": "hashing", "model": "nomic-embed-text", "baseUrl": "http://127.0.0.1:11434", "timeoutMs": 8000 }
   }
 }
 ```
 
 Env: `BC_LEDGER=0` disables the ledger; `BC_LEDGER_VAULT` overrides the vault path.
 
-### Known limits (v1)
+### Known limits (v2)
 
 - Assistant replies are captured when the chat's next request arrives (clients resend the
   conversation); a reply at the very end of a session is captured on that next request.
 - Box→raw mapping uses bili's message ids seen during the turns; a block created before the
   ledger existed shows "no raw mapping".
-- Verified end-to-end through the real proxy with a seeded box (`scripts/ledger-e2e.mts`,
-  `scripts/ledger-ui-e2e.mts`); the live compress-tool → box path is wired to
-  `session.state.blocks` and should be confirmed in a real session.
+- `index.sqlite` is trusted against the ledger `.head`; if notes are edited/deleted by hand,
+  `bc ledger verify` reports it and `bc ledger reindex` rebuilds the index from the notes.
+- Live compression blocks still come from the main chat AI until `compress.externalSummary` is
+  configured (Phase 3 adds the background Archivist side-AI + STATE.md).
 - Loopback-only, plain files on disk, no encryption.
 
 ### Dev
 
-- `node --import tsx --test tests/ledger-tripwire.test.ts` — unit tests (capture, boxes, recall,
-  gate, budget, cache, synonyms, compress-now, health).
+- `node --import tsx --test tests/ledger-tripwire.test.ts` — 28 unit tests (capture, boxes,
+  recall/gate/budget/cache, synonyms, compress-now, health, audit regressions, monthly sharding,
+  index rebuild, 20k-event cold start, vault scope, tool_result separation, supersession
+  penalty, cache bound, embedder fallback/dense BLOB).
 - `node --import tsx scripts/ledger-demo.mts` — scripted walkthrough in a throwaway vault.
 - `npm run build`, then `node --import tsx scripts/ledger-e2e.mts` and
   `scripts/ledger-ui-e2e.mts` — end-to-end through a real proxy process + mock upstream.

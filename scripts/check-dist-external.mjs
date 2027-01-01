@@ -96,6 +96,10 @@ function collectRefs(text, re, kind) {
     while ((m = re.exec(text)) !== null) {
         const spec = m[1];
         if (!spec || spec.startsWith(".") || spec.startsWith("/")) continue;
+        // Prefix-only Node builtins (node:sqlite, node:test, node:sea, ...) are listed in
+        // builtinModules WITH the `node:` prefix, so check the prefixed form before stripping.
+        if (spec.startsWith("node:") && NODE_BUILTINS.has(spec.split("/")[0])) continue;
+        if (spec.startsWith("node:")) continue; // node: scheme only resolves builtins
         const base = spec.replace(/^node:/, "").split("/")[0];
         if (NODE_BUILTINS.has(base)) continue;
         refs.push({ spec, kind, line: lineOf(text, m.index) });

@@ -9,7 +9,7 @@
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { LedgerRuntime } from "../src/ledger/runtime.ts";
+import { LedgerRuntime, closeLedgerRuntimesUnder } from "../src/ledger/runtime.ts";
 import { resolveLedgerOptions } from "../src/ledger/config.ts";
 
 const line = (s = "") => console.log(s);
@@ -59,5 +59,6 @@ try {
   line(`  dashboard: run "bc start" then open http://127.0.0.1:8787/__bili/ledger`);
   line(`  cli:       bc ledger status | health | diary --raw | recall "..." | verify`);
 } finally {
-  await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
+  closeLedgerRuntimesUnder(tmp);
+  await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {});
 }

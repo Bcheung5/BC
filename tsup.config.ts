@@ -57,6 +57,11 @@ defineConfig({
     //     chunk imports are plain `import ... from "./chunks/..."` and pass).
     splitting: true,
     shims: false,
+    // BC: keep the `node:` prefix on builtins. tsup defaults to stripping it
+    // (removeNodeProtocol: true), which turns `node:sqlite` into the bare
+    // specifier "sqlite" — not resolvable at runtime (sqlite is a
+    // prefix-only Node builtin, absent from bare builtinModules).
+    removeNodeProtocol: false,
     // acp-kernel is a BUILD-TIME dependency: tsup inlines it into dist so the
     // published artifact is self-contained (zero runtime deps). Without
     // noExternal, esbuild keeps `import ... from "acp-kernel"` in dist, and

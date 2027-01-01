@@ -5,7 +5,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { LedgerRuntime } from "../src/ledger/runtime.ts";
+import { LedgerRuntime, closeLedgerRuntimesUnder } from "../src/ledger/runtime.ts";
 import { resolveLedgerOptions } from "../src/ledger/config.ts";
 
 const REPO = path.resolve(import.meta.dirname, "..");
@@ -40,9 +40,10 @@ proc.stderr.on("data", (d) => (log += d));
 
 const cleanup = async () => {
   try { proc.kill(); } catch {}
-  await new Promise((r) => setTimeout(r, 300));
+  await new Promise((r) => setTimeout(r, 500));
   try { upstream.close(); } catch {}
-  await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
+  closeLedgerRuntimesUnder(vault);
+  await fs.rm(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {});
 };
 
 const messagesOf = (body: string) => JSON.parse(body).messages as any[];

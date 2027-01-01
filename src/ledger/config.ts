@@ -20,12 +20,29 @@ export interface LedgerRecallOptions {
   floor: number;
   /** Run the heuristic gate (the Bouncer) on each candidate box. */
   gate: boolean;
+  /**
+   * Which boxes may be recalled: "vault" (default — every session in this
+   * vault, so a forced new chat window still recalls prior work) or "session"
+   * (only boxes recorded for the current chat).
+   */
+  scope: "vault" | "session";
+  /** Characters of a tool_result excerpt pulled on an exact figure/path/error hit (0 = off). */
+  toolExcerptChars: number;
+}
+
+export interface LedgerEmbedderOptions {
+  /** "hashing" (offline, deterministic default) or "ollama" (dense embeddings, falls back to hashing when unreachable). */
+  type: "hashing" | "ollama";
+  model: string;
+  baseUrl: string;
+  timeoutMs: number;
 }
 
 export interface LedgerOptions {
   enabled: boolean;
   vault: string;
   recall: LedgerRecallOptions;
+  embedder: LedgerEmbedderOptions;
 }
 
 export const DEFAULT_RECALL: LedgerRecallOptions = {
@@ -36,6 +53,15 @@ export const DEFAULT_RECALL: LedgerRecallOptions = {
   minQueryChars: 12,
   floor: 0.15,
   gate: true,
+  scope: "vault",
+  toolExcerptChars: 800,
+};
+
+export const DEFAULT_EMBEDDER: LedgerEmbedderOptions = {
+  type: "hashing",
+  model: "nomic-embed-text",
+  baseUrl: "http://127.0.0.1:11434",
+  timeoutMs: 8000,
 };
 
 export function defaultVault(): string {
@@ -64,13 +90,22 @@ export function resolveLedgerOptions(fileConfig: unknown, env: NodeJS.ProcessEnv
     minQueryChars: Math.max(1, Math.floor(num(rc.minQueryChars, DEFAULT_RECALL.minQueryChars))),
     floor: num(rc.floor, DEFAULT_RECALL.floor),
     gate: rc.gate !== false,
+    scope: rc.scope === "session" ? "session" : "vault",
+    toolExcerptChars: Math.max(0, Math.floor(num(rc.toolExcerptChars, DEFAULT_RECALL.toolExcerptChars))),
+  };
+  const emb = raw.embedder && typeof raw.embedder === "object" && !Array.isArray(raw.embedder) ? (raw.embedder as Record<string, unknown>) : {};
+  const embedder: LedgerEmbedderOptions = {
+    type: emb.type === "ollama" ? "ollama" : "hashing",
+    model: typeof emb.model === "string" && emb.model.trim() ? emb.model.trim() : DEFAULT_EMBEDDER.model,
+    baseUrl: typeof emb.baseUrl === "string" && emb.baseUrl.trim() ? emb.baseUrl.trim() : DEFAULT_EMBEDDER.baseUrl,
+    timeoutMs: Math.max(100, Math.floor(num(emb.timeoutMs, DEFAULT_EMBEDDER.timeoutMs))),
   };
   let vault = typeof raw.vault === "string" && raw.vault.trim() ? raw.vault.trim() : defaultVault();
   vault = expandHome(vault);
   if (env.BC_LEDGER_VAULT) vault = expandHome(env.BC_LEDGER_VAULT);
   let enabled = raw.enabled !== false;
   if (env.BC_LEDGER !== undefined) enabled = env.BC_LEDGER !== "0" && env.BC_LEDGER !== "false";
-  return { enabled, vault: path.resolve(vault), recall };
+  return { enabled, vault: path.resolve(vault), recall, embedder };
 }
 
 /** Options from the active config file and the process environment. */

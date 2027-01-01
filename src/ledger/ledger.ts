@@ -138,7 +138,11 @@ export class Ledger {
       const ts = nowIso();
       const hash = computeEventHash({ seq, ts, kind, regime, prev: head.hash, meta, text: body });
       const ev = { id: eventId(seq, hash), seq, ts, kind, regime, prev: head.hash, hash, meta, text: body };
-      ev.file = `${ev.id}.md`;
+      // Monthly sharding (BC v2): new notes live under LEDGER/YYYY-MM/ so no directory grows
+      // without bound. Existing flat notes stay where they are; eventFiles() reads both.
+      const month = typeof ev.ts === 'string' ? ev.ts.slice(0, 7) : '';
+      const sub = /^\d{4}-\d{2}$/.test(month) ? month : '';
+      ev.file = sub ? `${sub}/${ev.id}.md` : `${ev.id}.md`;
       await atomicWriteFile(path.join(this.dir, ev.file), renderEventFile(ev));
       await atomicWriteFile(this.headFile, JSON.stringify({ seq, hash }) + '\n');
       return ev;
@@ -175,13 +179,13 @@ export class Ledger {
       const next = ahead[0];
       if (next.seq !== head.seq + 1) break;
       let ev = null;
-      try { ev = await this.readEvent(next.file.replace(/\.md$/, '')); } catch { ev = null; }
+      try { ev = await this._readFile(next.file); } catch { ev = null; }
       if (ev && ev.prev === head.hash && checkEventIntegrity(ev).ok) {
         await atomicWriteFile(this.headFile, JSON.stringify({ seq: ev.seq, hash: ev.hash }) + '\n');
         actions.push({ action: 'adopted', id: ev.id });
         continue;
       }
-      const dest = path.join(this.quarantineDir, `${next.file}.${Date.now()}`);
+      const dest = path.join(this.quarantineDir, `${path.basename(next.file)}.${Date.now()}`);
       await fs.mkdir(this.quarantineDir, { recursive: true });
       await fs.rename(path.join(this.dir, next.file), dest);
       actions.push({ action: 'quarantined', file: next.file, to: path.relative(this.dir, dest) });
@@ -221,15 +225,35 @@ export class Ledger {
     return last;
   }
 
-  /** Ledger notes on disk, sorted by sequence number. */
+  /**
+   * Ledger notes on disk, sorted by sequence number. Back-compatible with the
+   * original flat layout (LEDGER/*.md) and the monthly shards (LEDGER/YYYY-MM/*.md).
+   * `file` is always relative to the ledger root.
+   */
   async eventFiles() {
-    const names = await fs.readdir(this.dir);
+    let entries;
+    try {
+      entries = await fs.readdir(this.dir, { withFileTypes: true });
+    } catch (err) {
+      if (err.code === 'ENOENT') return [];
+      throw err;
+    }
     const out = [];
-    for (const name of names) {
+    for (const ent of entries) {
+      const name = ent.name;
+      if (ent.isDirectory() && /^\d{4}-\d{2}$/.test(name)) {
+        let inner;
+        try { inner = await fs.readdir(path.join(this.dir, name)); } catch { continue; }
+        for (const fn of inner) {
+          const m = FILE_RE.exec(fn);
+          if (m) out.push({ file: `${name}/${fn}`, seq: Number(m[1]) });
+        }
+        continue;
+      }
       const m = FILE_RE.exec(name);
       if (m) out.push({ file: name, seq: Number(m[1]) });
     }
-    return out.sort((a, b) => a.seq - b.seq);
+    return out.sort((a, b) => a.seq - b.seq || a.file.localeCompare(b.file));
   }
 
   async _readFile(file) {
@@ -248,9 +272,9 @@ export class Ledger {
     }
     const id = String(idOrSeq).replace(/\.md$/, '');
     if (!/^\d{6,}-[0-9a-f]{10}$/.test(id)) return null; // only a real ledger note id (no path traversal)
-    const file = `${id}.md`;
-    if (!(await exists(this.dir, file))) return null;
-    return this._readFile(file);
+    const f = (await this.eventFiles()).find((x) => x.file === `${id}.md` || x.file.endsWith(`/${id}.md`));
+    if (!f) return null;
+    return this._readFile(f.file);
   }
 
   /** Events with a sequence number greater than `seq` — reads only the newer notes (incremental sync). */
@@ -324,9 +348,21 @@ export class Ledger {
       const hint = head.seq < lastSeq ? ' (head is behind the notes: `bc ledger recover` re-attaches it if they are a valid continuation)' : '';
       problems.push({ type: 'head-mismatch', file: '.head', detail: `head says seq ${head.seq} / ${head.hash.slice(0, 10)}…, notes end at seq ${lastSeq} / ${prev.slice(0, 10)}…${hint}` });
     }
-    const names = await fs.readdir(this.dir);
-    for (const name of names) {
-      if (name.startsWith('.') || FILE_RE.test(name) || name.toLowerCase().endsWith('.md')) continue;
+    let entries = [];
+    try { entries = await fs.readdir(this.dir, { withFileTypes: true }); } catch { entries = []; }
+    for (const ent of entries) {
+      const name = ent.name;
+      if (name.startsWith('.')) continue;
+      if (ent.isDirectory() && /^\d{4}-\d{2}$/.test(name)) {
+        let inner = [];
+        try { inner = await fs.readdir(path.join(this.dir, name)); } catch { inner = []; }
+        for (const fn of inner) {
+          if (fn.startsWith('.') || FILE_RE.test(fn)) continue;
+          problems.push({ type: 'foreign-file', file: `${name}/${fn}`, detail: 'not a ledger note; ignored', info: true });
+        }
+        continue;
+      }
+      if (FILE_RE.test(name) || name.toLowerCase().endsWith('.md')) continue;
       problems.push({ type: 'foreign-file', file: name, detail: 'not a ledger note; ignored', info: true });
     }
     return {

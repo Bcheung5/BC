@@ -9,9 +9,10 @@ const USAGE = `bc ledger — inspect the ledger-tripwire memory
   bc ledger verify                  walk the hash chain (tamper check)
   bc ledger health [session]        per-box: time range, raw messages, dropped figures, recalls
   bc ledger diary [session] [--raw] the Memory Diary: boxes in time order (--raw expands their messages)
-  bc ledger search <query>          keyword search over the raw ledger
+  bc ledger search <query>          keyword search over the raw ledger (SQLite FTS5)
   bc ledger get <seq|id>            print one raw event
   bc ledger recover                 re-attach the head pointer to a valid note chain (after a partial restore)
+  bc ledger reindex                 drop the derived index.sqlite and rebuild it from LEDGER/
   bc ledger recall <query>          simulate the tripwire for a question (scores + gate; never writes)
   bc ledger concept list | add <name> [aliases...] | remove <name>
 `;
@@ -55,6 +56,7 @@ export async function runLedgerCommand(args: string[]): Promise<number> {
       line(`BC ledger — vault ${rt.vault}`);
       line(`  events ${h.ledger.events}  ·  ${Object.entries(h.ledger.counts).map(([k, n]) => `${k} ${n}`).join("  ")}`);
       line(`  session ${h.session ?? "(none)"}  ·  messages ${h.messages} (raw ${h.rawChars} chars)  ·  boxes ${h.boxes.length}  ·  recalls ${h.recalls}`);
+      line(`  index sqlite ${rt.store.countEvents()} event(s)  ·  ${rt.store.countBoxes()} box(es)  ·  ${rt.store.countAugment()} cached page(s)  ·  recall scope ${rt.opts.recall.scope}  ·  embedder ${rt.embedMode}`);
       line(`  integrity ${v.ok ? "ok" : "FAILED"}  ·  checked ${v.checked}  ·  head #${v.head.seq} ${String(v.head.hash).slice(0, 10)}…`);
       if (!v.ok) for (const p of v.problems) line(`  [!] ${p.type}: ${p.file} — ${p.detail}`);
       return v.ok ? 0 : 1;
@@ -117,7 +119,7 @@ export async function runLedgerCommand(args: string[]): Promise<number> {
         console.error("bc ledger search: <query> is required");
         return 2;
       }
-      const found = await rt.ledger.search(q, { k: 10 });
+      const found = await rt.search(q, { k: 10 });
       if (!found.length) {
         line("(nothing found)");
         return 0;
@@ -150,12 +152,14 @@ export async function runLedgerCommand(args: string[]): Promise<number> {
       }
       const h = await rt.health();
       const sid = h.session ?? "default";
-      const scored = rt._scoreDocs(q, sid);
+      const needles = rt.opts.recall.toolExcerptChars > 0 ? (await import("./runtime.js")).needleTokens(q) : [];
+      if (needles.length) line(`exact needles for tool evidence: ${needles.join(", ")}`);
+      const scored = await rt.scoreDocs(q, sid);
       if (!scored.length) line("(below the tripwire floor — nothing would fire)");
       for (const c of scored) {
         const aliases = rt._aliasHits(c.doc, q);
         const gate = await rt.verifier.verify({ query: q, event: { text: c.doc.text } });
-        line(`candidate box #${c.doc.blockId}  score ${c.score}  vector ${c.parts.vector} terms ${c.parts.terms} phrase ${c.parts.phrase}${aliases.length ? "  alias +0.15 (" + aliases.join(", ") + ")" : ""}  gate ${gate.ok ? "PASS" : "reject"} (${gate.reason})`);
+        line(`candidate box #${c.doc.blockId}  score ${c.score}  fts ${c.parts.fts} vector ${c.parts.vector} terms ${c.parts.terms} phrase ${c.parts.phrase}${c.parts.superseded ? "  superseded ×0.25" : ""}${aliases.length ? "  alias +0.15 (" + aliases.join(", ") + ")" : ""}  gate ${gate.ok ? "PASS" : "reject"} (${gate.reason})`);
       }
       if (scored.length) {
         const built = await rt._buildBlock(q, sid, new Map(), { learn: false }); // simulation: never touches learned.json
@@ -171,6 +175,11 @@ export async function runLedgerCommand(args: string[]): Promise<number> {
       const v = await rt.ledger.verify();
       line(`verify: ${v.ok ? "ok" : "FAILED"} (${v.checked} events, head #${v.head.seq})`);
       return v.ok ? 0 : 1;
+    }
+    if (sub === "reindex") {
+      const r = await rt.reindex();
+      line(`[ok] index.sqlite rebuilt from LEDGER/: ${r.events} event(s), ${r.boxes} box(es), ${r.decisions} decision(s)`);
+      return 0;
     }
     if (sub === "concept") {
       const action = rest[0];
